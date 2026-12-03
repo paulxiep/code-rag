@@ -1,4 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { createGenerator } from "../public/liquid/generator.js";
 import { createDecoder } from "../public/liquid/liquid-decoder.mjs";
@@ -44,6 +50,10 @@ test("Liquid chunks prefill, advances cached positions, and releases each tensor
     };
     const config = { layer_types: ["conv"], hidden_size: 1, conv_L_cache: 2, eos_token_id: 2, max_position_embeddings: 8192 };
     const decoder = createDecoder({ ort: { Tensor }, session, tokenizer, config, cacheType: "float16" });
+    await assert.rejects(decoder.generate(" "), { code: "ERR_GENERATION_REQUEST" });
+    config.max_position_embeddings = 512;
+    await assert.rejects(decoder.generate("hi"), { code: "ERR_GENERATION_REQUEST" });
+    config.max_position_embeddings = 8192;
     assert.equal(await decoder.generate(" hi "), "answer");
     assert.deepEqual(lengths, [256, 256, 1, 1]);
     assert.ok(tensors.every(t => t.disposed));
@@ -101,4 +111,65 @@ test("a crashed worker rejects pending requests and the next request opens a new
     assert.equal(await next, "recovered");
     generator.dispose();
     await assert.rejects(generator.generate("closed"), /closed/);
+});
+
+test("native worker reuses the model, recovers from errors and releases on EOF", { timeout: 10_000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "code-rag-native-worker-"));
+    let child;
+    let closed;
+    t.after(async () => {
+        child?.kill();
+        await closed;
+        await rm(dir, { recursive: true, force: true });
+    });
+    const worker = join(dir, "native-worker.mjs");
+    await copyFile(new URL("../public/liquid/native-worker.mjs", import.meta.url), worker);
+    await copyFile(new URL("../public/liquid/native-model.mjs", import.meta.url), join(dir, "native-model.mjs"));
+    await writeFile(join(dir, "model.mjs"), `
+        let loads = 0;
+        export async function loadModel({ platform, cacheDir }) {
+            if (platform !== "node" || cacheDir !== process.env.LOCAL_MODEL_CACHE_DIR) throw new Error("wrong model configuration");
+            const id = ++loads;
+            if (id === 1) throw new Error("load failed");
+            let calls = 0;
+            return {
+                async generate(prompt) {
+                    if (prompt === "too long") throw Object.assign(new Error("request failed"), { code: "ERR_GENERATION_REQUEST" });
+                    if (prompt === "broken") throw new Error("session failed");
+                    return id + "/" + (++calls) + ": " + prompt;
+                },
+                dispose() { console.error("released " + id); },
+            };
+        }
+    `);
+    child = spawn(process.execPath, [worker], {
+        env: { ...process.env, LOCAL_MODEL_CACHE_DIR: dir },
+        stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    });
+    closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+    let diagnostics = "";
+    child.stderr.setEncoding("utf8").on("data", text => { diagnostics += text; });
+    async function response() {
+        const line = await lines.next();
+        assert.equal(line.done, false, diagnostics);
+        return JSON.parse(line.value);
+    }
+    child.stdin.write('bad JSON\r\n{"prompt":" "}\nnull\n{"prompt":"one"}\n');
+    assert.equal(typeof (await response()).error, "string");
+    assert.deepEqual(await response(), { error: "An input prompt is required." });
+    assert.deepEqual(await response(), { error: "An input prompt is required." });
+    assert.deepEqual(await response(), { error: "load failed" });
+    for (const prompt of ["hello\nworld", "too long", "again", "broken", "recovered"]) {
+        child.stdin.write(JSON.stringify({ prompt }) + "\n");
+    }
+    assert.deepEqual(await response(), { answer: "2/1: hello\nworld" });
+    assert.deepEqual(await response(), { error: "request failed" });
+    assert.deepEqual(await response(), { answer: "2/2: again" });
+    assert.deepEqual(await response(), { error: "session failed" });
+    assert.deepEqual(await response(), { answer: "3/1: recovered" });
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+    assert.equal((await lines.next()).done, true);
+    assert.deepEqual(diagnostics.trim().split(/\r?\n/), ["released 2", "released 3"]);
 });

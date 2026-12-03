@@ -1611,6 +1611,9 @@ dependencies = [
  "async-trait",
  "code-rag-store",
  "rig-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 

@@ -26,16 +26,21 @@ function nextToken(scores) {
     return token;
 }
 
+// A rejected request leaves the inference session usable for the next prompt.
+function requestError(message) {
+    return Object.assign(new Error(message), { code: "ERR_GENERATION_REQUEST" });
+}
+
 export function createDecoder({ ort, session, tokenizer, config, cacheType }) {
     const names = cacheNames(config);
     const int64 = (values, dims) => new ort.Tensor("int64", values, dims);
     const empty = cacheType === "float16" ? Uint16Array : Float32Array;
     return {
         async generate(prompt) {
-            if (typeof prompt !== "string" || !prompt.trim()) throw new Error("An input prompt is required.");
+            if (typeof prompt !== "string" || !prompt.trim()) throw requestError("An input prompt is required.");
             const ids = tokenizer.encode(formatChat(prompt), { add_special_tokens: false }).ids;
             const budget = Math.min(4096, config.max_position_embeddings - ids.length);
-            if (budget < 128) throw new Error("Input exceeds the local model context.");
+            if (budget < 128) throw requestError("Input exceeds the local model context.");
             const cache = {};
             for (const [input, , dims] of names) {
                 cache[input] = new ort.Tensor(cacheType, new empty(dims.reduce((a, b) => a * b, 1)), dims);
@@ -72,9 +77,9 @@ export function createDecoder({ ort, session, tokenizer, config, cacheType }) {
                     answer.push(token);
                     if (answer.length < budget) token = await step([token]);
                 }
-                if (token !== config.eos_token_id) throw new Error("The local model ran out of answer tokens.");
+                if (token !== config.eos_token_id) throw requestError("The local model ran out of answer tokens.");
                 const text = answer.length ? tokenizer.decode(answer, { skip_special_tokens: true }).replace(/^\s*(?:<think>[\s\S]*?<\/think>\s*)+/, "").trim() : "";
-                if (!text || text.startsWith("<think>")) throw new Error("The local model returned no completed answer.");
+                if (!text || text.startsWith("<think>")) throw requestError("The local model returned no completed answer.");
                 return text;
             } finally {
                 for (const t of Object.values(cache)) t.dispose();

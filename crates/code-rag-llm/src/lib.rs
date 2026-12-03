@@ -5,66 +5,133 @@ pub mod rig_gemini;
 #[cfg(feature = "legacy-gemini")]
 pub use rig_gemini::RigGeminiImpl;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use async_trait::async_trait;
 use code_rag_store::{LlmError, seams::LlmClient};
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
+};
 
-/// The CLI consumes the same model configuration and inference code as
-/// the browser worker. Limit native requests to one model allocation at a time.
-#[derive(Default)]
+/// One lazily started CPU model session, shared by requests to this adapter.
 pub struct LocalLlmClient {
-    inference: Mutex<()>,
+    worker_path: PathBuf,
+    worker: Mutex<Option<ModelWorker>>,
+}
+
+impl Default for LocalLlmClient {
+    fn default() -> Self {
+        let entry = "liquid/native-worker.mjs";
+        let worker_path = match std::env::var_os("UI_DIST") {
+            Some(dist) => PathBuf::from(dist).join(entry),
+            None => {
+                let dist = Path::new("crates/code-rag-ui/dist").join(entry);
+                if dist.is_file() {
+                    dist
+                } else {
+                    Path::new("crates/code-rag-ui/public").join(entry)
+                }
+            }
+        };
+        Self {
+            worker_path,
+            worker: Mutex::new(None),
+        }
+    }
 }
 
 #[async_trait]
 impl LlmClient for LocalLlmClient {
     async fn generate(&self, prompt: &str) -> Result<String, LlmError> {
-        let _guard = self.inference.lock().await;
-        let ui_dist = std::env::var_os("UI_DIST")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("crates/code-rag-ui/dist"));
-        let mut cli = ui_dist.join("liquid/cli.mjs");
-        // Source checkout without a Trunk build (headless HTTP users).
-        if std::env::var_os("UI_DIST").is_none() && !cli.is_file() {
-            cli = PathBuf::from("crates/code-rag-ui/public/liquid/cli.mjs");
+        let mut slot = self.worker.lock().await;
+        // Keep the worker outside the slot during I/O. Cancellation or a broken
+        // frame drops the child, so a later caller can never receive this reply.
+        let mut worker = if let Some(mut worker) = slot.take()
+            && worker.child.try_wait().map_err(worker_io)?.is_none()
+        {
+            worker
+        } else {
+            ModelWorker::start(&self.worker_path)?
+        };
+        let reply = worker.request(prompt).await?;
+        *slot = Some(worker);
+        match reply {
+            Reply::Answer(answer) if !answer.trim().is_empty() => Ok(answer.trim().to_owned()),
+            Reply::Answer(_) => Err(LlmError::Generation(
+                "Model returned an empty answer".into(),
+            )),
+            Reply::Error(message) => Err(LlmError::Generation(message)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reply {
+    Answer(String),
+    Error(String),
+}
+
+struct ModelWorker {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+fn worker_io(err: std::io::Error) -> LlmError {
+    LlmError::Generation(format!("Native model worker I/O failed: {err}"))
+}
+
+impl ModelWorker {
+    fn start(path: &Path) -> Result<Self, LlmError> {
+        if !path.is_file() {
+            return Err(LlmError::Generation(format!(
+                "Native model worker not found at {}. Rebuild the UI assets.",
+                path.display()
+            )));
         }
         let mut child = Command::new("node")
-            .arg(&cli)
+            .arg(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
-                LlmError::Generation(format!("Could not start Node for {}: {e}", cli.display()))
+                LlmError::Generation(format!("Could not start Node for {}: {e}", path.display()))
             })?;
-        let mut stdin = child.stdin.take().expect("piped model stdin");
-        stdin
-            .write_all(prompt.as_bytes())
+        let input = child.stdin.take().expect("piped model stdin");
+        let output = BufReader::new(child.stdout.take().expect("piped model stdout"));
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    async fn request(&mut self, prompt: &str) -> Result<Reply, LlmError> {
+        let mut request = serde_json::json!({ "prompt": prompt }).to_string();
+        request.push('\n');
+        self.input
+            .write_all(request.as_bytes())
             .await
-            .map_err(|e| LlmError::Generation(format!("Could not write model input: {e}")))?;
-        drop(stdin);
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| LlmError::Generation(format!("Could not read model output: {e}")))?;
-        if !output.status.success() {
-            return Err(LlmError::Generation(format!(
-                "Model runtime exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        let answer = String::from_utf8(output.stdout)
-            .map_err(|e| LlmError::Generation(format!("Invalid model output: {e}")))?;
-        if answer.trim().is_empty() {
+            .map_err(worker_io)?;
+        let mut line = String::new();
+        self.output.read_line(&mut line).await.map_err(worker_io)?;
+        if !line.ends_with('\n') {
             return Err(LlmError::Generation(
-                "Model returned an empty answer".into(),
+                "Native model worker closed its output before sending a complete reply".into(),
             ));
         }
-        Ok(answer.trim().to_owned())
+        serde_json::from_str(&line).map_err(|e| {
+            LlmError::Generation(format!("Invalid reply from native model worker: {e}"))
+        })
     }
 }
+
+#[cfg(test)]
+mod tests;
