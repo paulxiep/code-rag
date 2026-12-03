@@ -1,15 +1,13 @@
-# Gemini API key (get from https://aistudio.google.com/apikey)
-GEMINI_API_KEY=your_api_key_here
-
-# Model to use
-GEMINI_MODEL=gemini-3.1-flash-lite
-
 # LanceDB storage path
 DB_PATH=./data/portfolio.lance
 
 # Server config
 HOST=127.0.0.1
 PORT=3000
+
+# Optional native chat settings. The browser downloads and caches its own models.
+# ENABLE_RERANKER=true
+# LOCAL_MODEL_CACHE_DIR=/path/to/native-answer-model-cache
 
 # Logging level
 RUST_LOG=code_rag_chat=debug

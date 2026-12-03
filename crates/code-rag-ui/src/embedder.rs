@@ -12,7 +12,7 @@ extern "C" {
 }
 
 /// Embed a query string, returning a 384-dim f32 vector.
-/// On first call, downloads the model (~33 MB, cached in IndexedDB).
+/// On first call, downloads the model (133 MB of FP32 weights).
 pub async fn embed_query(text: &str) -> Result<Vec<f32>, String> {
     let result = js_embed_query(text)
         .await

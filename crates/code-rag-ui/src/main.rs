@@ -1,20 +1,23 @@
 mod api;
+#[cfg(feature = "legacy-gemini")]
+pub mod auth;
 mod components;
 
-#[cfg(feature = "standalone")]
-mod auth;
 #[cfg(feature = "standalone")]
 mod data;
 #[cfg(feature = "standalone")]
 mod embedder;
-#[cfg(feature = "standalone")]
-mod gemini;
+#[cfg(feature = "legacy-gemini")]
+pub mod gemini;
+mod generator;
 #[cfg(feature = "standalone")]
 mod graph_bridge;
 #[cfg(feature = "standalone")]
 mod reranker;
 #[cfg(feature = "standalone")]
 mod search;
+#[cfg(feature = "standalone")]
+mod source_links;
 #[cfg(feature = "standalone")]
 mod standalone_api;
 #[cfg(feature = "standalone")]
@@ -27,6 +30,26 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use components::ChatView;
+use generator::GeneratorStatus;
+
+// Explicit entry points for integrations that enable the historical provider.
+#[cfg(all(feature = "legacy-gemini", not(feature = "standalone")))]
+pub use api::send_chat;
+#[cfg(feature = "legacy-gemini")]
+pub use components::AuthPanel;
+#[cfg(all(feature = "legacy-gemini", feature = "standalone"))]
+pub use standalone_api::send_chat_standalone;
+
+#[cfg(feature = "standalone")]
+type SearchIndex = LocalResource<
+    Result<
+        (
+            std::sync::Arc<data::ChunkIndex>,
+            std::sync::Arc<code_rag_engine::intent::IntentClassifier>,
+        ),
+        String,
+    >,
+>;
 
 /// Which top-level view is active (standalone demo only).
 #[cfg(feature = "standalone")]
@@ -41,17 +64,31 @@ pub enum ActiveTab {
 /// with another `RwSignal<Option<String>>`.
 #[cfg(feature = "standalone")]
 #[derive(Clone, Copy)]
-pub struct PendingQuery(pub RwSignal<Option<PendingChat>>);
+pub struct PendingQuery(pub RwSignal<Option<ChatInput>>);
 
-/// A chat request queued by another view (topology click-a-node). Carries the
-/// clicked chunk's id so retrieval can guarantee that exact chunk reaches the
-/// context — identifier resolution alone is unreliable for generic names that
-/// exist in several projects (`Player`, `Config`, …).
+#[derive(Clone)]
+pub struct ChatInput {
+    pub query: String,
+    #[cfg(feature = "standalone")]
+    pub anchor: Option<GraphAnchor>,
+}
+
+impl ChatInput {
+    fn typed(query: &str) -> Self {
+        Self {
+            query: query.trim().to_owned(),
+            #[cfg(feature = "standalone")]
+            anchor: None,
+        }
+    }
+}
+
+/// A chunk ID can recur in two separately ingested projects with the same path and content.
 #[cfg(feature = "standalone")]
 #[derive(Clone)]
-pub struct PendingChat {
-    pub query: String,
-    pub anchor_chunk_id: Option<String>,
+pub struct GraphAnchor {
+    pub project: String,
+    pub chunk_id: String,
 }
 
 /// R5: the selected project, shared app-wide. The top projects bar is the
@@ -95,6 +132,7 @@ fn backend_app() -> impl IntoView {
             <header class="app-header">
                 <h1>"Code RAG Chat"</h1>
                 <p>"Ask questions about the indexed codebase"</p>
+                <GeneratorStatus />
             </header>
 
             <Show when=move || !projects.get().is_empty()>
@@ -116,19 +154,16 @@ fn backend_app() -> impl IntoView {
 
 #[cfg(feature = "standalone")]
 fn standalone_app() -> impl IntoView {
-    use code_rag_engine::intent::IntentClassifier;
-    use components::{AuthPanel, TopologyView};
+    use components::TopologyView;
     use std::sync::Arc;
 
-    // Auth state (loaded from localStorage)
-    let auth_signal: RwSignal<Option<auth::AuthMethod>> = RwSignal::new(auth::load_auth());
-    provide_context(auth_signal);
-
-    // Index + classifier signals (None until loaded)
-    let index_signal: RwSignal<Option<Arc<data::ChunkIndex>>> = RwSignal::new(None);
-    let classifier_signal: RwSignal<Option<Arc<IntentClassifier>>> = RwSignal::new(None);
-    provide_context(index_signal);
-    provide_context(classifier_signal);
+    // Source links are optional for older exports and local standalone indexes.
+    let source_revisions = LocalResource::new(|| async {
+        source_links::SourceRevisions::load()
+            .await
+            .unwrap_or_default()
+    });
+    provide_context(source_revisions);
 
     // R5: active tab + the topology→chat pending-query channel.
     let tab: RwSignal<ActiveTab> = RwSignal::new(ActiveTab::Chat);
@@ -143,59 +178,37 @@ fn standalone_app() -> impl IntoView {
 
     let (projects, set_projects) = signal(Vec::<String>::new());
     let (load_error, set_load_error) = signal(Option::<String>::None);
-    let (embedder_status, set_embedder_status) = signal("Loading index...");
-
-    // Load index, build classifier, pre-warm embedder
-    spawn_local(async move {
-        match data::load_index("static/index.json").await {
-            Ok(index) => {
-                set_projects.set(index.projects.clone());
-                // Default selection: first indexed project.
-                if let Some(first) = index.projects.first().cloned() {
-                    selected_project.0.set(Some(first));
-                }
-                let classifier = standalone_api::build_classifier(&index);
-                classifier_signal.set(Some(Arc::new(classifier)));
-                index_signal.set(Some(Arc::new(index)));
-
-                set_embedder_status.set("Loading AI models...");
-                // Pre-warm the embedder (downloads model on first use)
-                match embedder::init().await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        web_sys::console::warn_1(&format!("Embedder pre-warm failed: {e}").into());
-                    }
-                }
-                // Pre-warm the reranker (non-fatal on failure)
-                match reranker::init().await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        web_sys::console::warn_1(&format!("Reranker pre-warm failed: {e}").into());
-                    }
-                }
-                set_embedder_status.set("Ready");
+    // The chat can await this same resource when a question arrives during loading.
+    let index: SearchIndex = LocalResource::new(move || async move {
+        let data = data::load_index("static/index.json")
+            .await
+            .inspect_err(|e| {
+                set_load_error.set(Some(e.clone()));
+            })?;
+        set_projects.set(data.projects.clone());
+        selected_project.0.set(data.projects.first().cloned());
+        let classifier = standalone_api::build_classifier(&data);
+        spawn_local(async {
+            if let Err(e) = embedder::init().await {
+                web_sys::console::warn_1(&e.into());
             }
-            Err(e) => {
-                set_load_error.set(Some(format!("Failed to load index: {e}")));
+            if let Err(e) = reranker::init().await {
+                web_sys::console::warn_1(&e.into());
             }
-        }
+        });
+        Ok((Arc::new(data), Arc::new(classifier)))
     });
-
+    provide_context(index);
     let api_base = api_base_url();
-    let index_ready = move || index_signal.get().is_some();
 
     view! {
         <div class="app">
             <header class="app-header">
-                <div class="header-top">
-                    <h1>"Code RAG Chat"</h1>
-                    <AuthPanel />
-                </div>
+                <h1>"Code RAG Chat"</h1>
                 <p>"Ask questions about the indexed codebase"</p>
-                <Show when=move || {
-                    !index_ready() && load_error.get().is_none()
-                }>
-                    <p class="loading-status">{move || embedder_status.get()}</p>
+                <GeneratorStatus />
+                <Show when=move || index.get().is_none()>
+                    <p class="loading-status">"Loading search index…"</p>
                 </Show>
             </header>
 
@@ -239,41 +252,39 @@ fn standalone_app() -> impl IntoView {
                 </div>
             </Show>
 
-            <Show when=index_ready>
-                <div class="tab-strip" role="tablist">
-                    <button
-                        class="tab-btn"
-                        role="tab"
-                        class:active=move || tab.get() == ActiveTab::Chat
-                        attr:aria-selected=move || (tab.get() == ActiveTab::Chat).to_string()
-                        on:click=move |_| tab.set(ActiveTab::Chat)
-                    >
-                        "Chat"
-                    </button>
-                    <button
-                        class="tab-btn"
-                        role="tab"
-                        class:active=move || tab.get() == ActiveTab::Topology
-                        attr:aria-selected=move || (tab.get() == ActiveTab::Topology).to_string()
-                        on:click=move |_| {
-                            topology_opened.set(true);
-                            tab.set(ActiveTab::Topology);
-                        }
-                    >
-                        "Topology"
-                    </button>
-                </div>
-                // Both panels stay mounted (chat history + graph layout are
-                // component-local state); tabs only toggle visibility.
-                <div class="tab-panel" class:hidden=move || tab.get() != ActiveTab::Chat>
-                    <ChatView api_base=api_base.clone() />
-                </div>
-                <div class="tab-panel" class:hidden=move || tab.get() != ActiveTab::Topology>
-                    <Show when=move || topology_opened.get()>
-                        <TopologyView />
-                    </Show>
-                </div>
-            </Show>
+            <div class="tab-strip" role="tablist">
+                <button
+                    class="tab-btn"
+                    role="tab"
+                    class:active=move || tab.get() == ActiveTab::Chat
+                    attr:aria-selected=move || (tab.get() == ActiveTab::Chat).to_string()
+                    on:click=move |_| tab.set(ActiveTab::Chat)
+                >
+                    "Chat"
+                </button>
+                <button
+                    class="tab-btn"
+                    role="tab"
+                    class:active=move || tab.get() == ActiveTab::Topology
+                    attr:aria-selected=move || (tab.get() == ActiveTab::Topology).to_string()
+                    on:click=move |_| {
+                        topology_opened.set(true);
+                        tab.set(ActiveTab::Topology);
+                    }
+                >
+                    "Topology"
+                </button>
+            </div>
+            // Both panels stay mounted (chat history + graph layout are
+            // component-local state); tabs only toggle visibility.
+            <div class="tab-panel" class:hidden=move || tab.get() != ActiveTab::Chat>
+                <ChatView api_base=api_base.clone() />
+            </div>
+            <div class="tab-panel" class:hidden=move || tab.get() != ActiveTab::Topology>
+                <Show when=move || topology_opened.get()>
+                    <TopologyView />
+                </Show>
+            </div>
         </div>
     }
 }

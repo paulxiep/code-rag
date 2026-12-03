@@ -18,6 +18,9 @@ version = "0.1.0"
 authors = ["paulxiep"]
 edition = "2024"
 
+[features]
+legacy-gemini = ["code-rag-core/legacy-gemini", "code-rag-llm/legacy-gemini"]
+
 [[bin]]
 name = "code-rag-chat"
 path = "src/main.rs"
@@ -39,9 +42,6 @@ code-rag-llm = { path = "crates/code-rag-llm" }
 code-rag-core = { path = "crates/code-rag-core" }
 caravan-rpc = { workspace = true }
 async-trait = "0.1"
-
-# (M5) `rig-core` dependency dropped — moved with RigGeminiImpl to
-# `code-rag-llm`. The chat binary reaches it transitively now.
 
 # Web
 axum = "0.8"

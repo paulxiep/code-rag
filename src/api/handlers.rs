@@ -1,7 +1,8 @@
 use axum::{Json, extract::State};
+use code_rag_core::dto::build_packed_sources;
 use std::sync::Arc;
 
-use super::dto::{self, *};
+use super::dto::*;
 use super::error::ApiError;
 use super::state::AppState;
 use crate::engine::{LlmClient, context, intent, retriever};
@@ -12,6 +13,21 @@ pub async fn chat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatRequest>,
 ) -> Result<Json<ChatResponse>, ApiError> {
+    let Json(prepared) = prepare_chat(State(state), Json(req)).await?;
+    let answer = caravan_rpc::client::<dyn LlmClient>()
+        .generate(&prepared.prompt)
+        .await?;
+    Ok(Json(ChatResponse {
+        answer,
+        sources: prepared.sources,
+        intent: prepared.intent,
+    }))
+}
+
+pub async fn prepare_chat(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChatRequest>,
+) -> Result<Json<PreparedChat>, ApiError> {
     let query = req.query.trim();
     if query.is_empty() {
         return Err(ApiError::BadRequest("Query cannot be empty".into()));
@@ -20,10 +36,9 @@ pub async fn chat(
     // Pull seam handles from the Caravan RPC registry. When
     // `CARAVAN_RPC_PEERS` is unset (normal local-run / compose), each
     // `client::<dyn I>()` is a registry lookup that returns the `Arc`
-    // registered at AppState::from_config — no overhead.
+    // registered during application startup.
     let embedder = caravan_rpc::client::<dyn Embedder>();
     let store = caravan_rpc::client::<dyn VectorReader>();
-    let llm = caravan_rpc::client::<dyn LlmClient>();
     let reranker = caravan_rpc::try_client::<dyn Reranker>();
 
     let query_embedding = embedder.embed_one(query)?;
@@ -45,7 +60,7 @@ pub async fn chat(
     };
     let retrieval_config = intent::route(intent, &state.config.routing);
 
-    let result = retriever::retrieve(
+    let mut result = retriever::retrieve(
         retriever::QueryContext {
             query,
             embedding: &query_embedding,
@@ -59,19 +74,13 @@ pub async fn chat(
     )
     .await?;
 
-    // Build context (pure function)
-    let context = context::build_context(&result);
-    let prompt = context::build_prompt(query, &context);
-
-    // LLM call runs without any lock (slow: 2-5 seconds)
-    let answer = llm.generate(&prompt).await?;
-
-    // Build response
-    let sources = dto::build_sources(&result);
+    let packed = context::pack_answer_context(query, &mut result, None);
+    let prompt = context::build_prompt(query, &packed.text);
+    let sources = build_packed_sources(&result, &packed);
     let intent = result.intent;
 
-    Ok(Json(ChatResponse {
-        answer,
+    Ok(Json(PreparedChat {
+        prompt,
         sources,
         intent,
     }))

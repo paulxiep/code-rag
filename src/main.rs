@@ -33,7 +33,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Configuration
     let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "./data/portfolio.lance".into());
-    let model = std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.1-flash-lite".into());
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -43,12 +42,12 @@ async fn main() -> anyhow::Result<()> {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    tracing::info!(db_path, model, enable_reranker, "Initializing application");
+    tracing::info!(db_path, enable_reranker, "Initializing application");
 
-    // Build application state. `from_config` calls `caravan_rpc::provide()`
+    // Build application state. `local` calls `caravan_rpc::provide()`
     // for each #[wagon] trait — must happen BEFORE `run_or_serve` so the
     // SDK has registered impls available in peer mode.
-    let state = api::AppState::from_config(&db_path, &model, enable_reranker).await?;
+    let state = api::AppState::local(&db_path, enable_reranker).await?;
 
     // Caravan-RPC contract: dispatches to peer-serve mode when
     // CARAVAN_RPC_ROLE=peer-<Interface> is set, otherwise runs the chat

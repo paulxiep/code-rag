@@ -11,10 +11,18 @@ pub struct ChatRequest {
     pub query: String,
 }
 
-/// POST /chat response
+/// A completed exchange, after the local answer provider has consumed the prompt.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatResponse {
     pub answer: String,
+    pub sources: Vec<SourceInfo>,
+    pub intent: String,
+}
+
+/// Output of retrieval, shared by the local-server and standalone UI paths.
+#[derive(Debug, Deserialize)]
+pub struct PreparedChat {
+    pub prompt: String,
     pub sources: Vec<SourceInfo>,
     pub intent: String,
 }
@@ -33,7 +41,13 @@ pub struct SourceInfo {
     #[allow(dead_code)]
     pub relevance: f32,
     pub relevance_pct: u8,
+    #[serde(default)]
+    pub exact: bool,
     pub line: usize,
+    /// Inclusive, 1-based lines of the revision-pinned file actually shown to the generator.
+    #[cfg(feature = "standalone")]
+    #[serde(default)]
+    pub visible_lines: Vec<(usize, usize)>,
 }
 
 /// GET /projects response
@@ -43,10 +57,25 @@ pub struct ProjectsResponse {
     pub projects: Vec<String>,
 }
 
-/// Send a chat query to the backend API.
+/// Retrieve evidence on the native server, then generate in the visitor's browser.
 #[cfg(not(feature = "standalone"))]
+pub async fn prepare_chat(base_url: &str, query: &str) -> Result<PreparedChat, String> {
+    post_chat(base_url, "/chat/prepare", query).await
+}
+
+/// Original server-generated chat client, retained for consumers of the full HTTP response.
+#[cfg(all(not(feature = "standalone"), feature = "legacy-gemini"))]
 pub async fn send_chat(base_url: &str, query: &str) -> Result<ChatResponse, String> {
-    let url = format!("{}/chat", base_url);
+    post_chat(base_url, "/chat", query).await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn post_chat<T: serde::de::DeserializeOwned>(
+    base_url: &str,
+    route: &str,
+    query: &str,
+) -> Result<T, String> {
+    let url = format!("{base_url}{route}");
     let body = ChatRequest {
         query: query.to_string(),
     };
@@ -65,7 +94,7 @@ pub async fn send_chat(base_url: &str, query: &str) -> Result<ChatResponse, Stri
         return Err(format!("API error ({status}): {text}"));
     }
 
-    resp.json::<ChatResponse>()
+    resp.json::<T>()
         .await
         .map_err(|e| format!("Failed to parse response: {e}"))
 }

@@ -39,7 +39,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
 
-/// Skill text shipped at compile time so `init` doesn't depend on the source
+/// Skill text shipped at compile time so setup doesn't depend on the source
 /// tree being present at runtime.
 const BUNDLED_SKILL: &str = include_str!("../skills/code-rag.md");
 
@@ -73,10 +73,9 @@ struct Cli {
     #[arg(long, default_value = ".", global = true)]
     repo_path: String,
 
-    /// LLM model name — AppState requires one even though MCP never calls the
-    /// LLM. Value is unused at tool-call time; any string is fine.
-    #[arg(long, default_value = "gemini-3.1-flash-lite", global = true)]
-    model: String,
+    /// Retained for existing MCP launch commands. MCP only retrieves sources.
+    #[arg(long, hide = true, global = true)]
+    model: Option<String>,
 
     /// Disable the cross-encoder reranker. Useful when running on machines
     /// without the ONNX model cached and offline.
@@ -408,7 +407,7 @@ impl CodeRagServer {
     }
 
     #[tool(
-        description = "Semantic + hybrid search over the indexed repository. Routes by query intent (overview / implementation / relationship / comparison) and returns ranked code, README, folder, and module-doc chunks. Pass `intent` to override the classifier."
+        description = "Search the index for relevant code and documentation. Returns ranked chunk metadata including chunk_id, path, label, project, relevance and starting line. Pass intent to override classification. Use code_rag_neighbors to read source around a code hit."
     )]
     async fn code_rag_search(
         &self,
@@ -462,7 +461,7 @@ impl CodeRagServer {
     }
 
     #[tool(
-        description = "Call-graph traversal. Given a function identifier, returns its callers and/or callees as caller_chunk_id + caller_identifier + caller_file pairs. `direction` can be 'callers' (who calls X?), 'callees' (what does X call?), or 'both' (default)."
+        description = "Look up callers or callees of a unique function identifier in the indexed call graph. Each edge result includes chunk_id, identifier, file and resolution_tier. Set direction to callers, callees or both (default)."
     )]
     async fn code_rag_graph(
         &self,
@@ -543,7 +542,7 @@ impl CodeRagServer {
     }
 
     #[tool(
-        description = "Expand the source window around a previously-returned chunk_id. Reads `window` lines centred on the chunk's start line. Saves Claude a full `Read` when a search hit's 30-line excerpt isn't enough context. Default window is 20."
+        description = "Read numbered lines from the current checkout around the indexed start line of a code chunk. Pass a code chunk_id from search. The window parameter defaults to 20 and is capped at 500."
     )]
     async fn code_rag_neighbors(
         &self,
@@ -705,7 +704,7 @@ impl CodeRagServer {
     }
 
     #[tool(
-        description = "Detect circular dependencies: elementary cycles in the file-level import graph. An empty result is a positive signal (the import graph is acyclic)."
+        description = "Find cycles in a project's indexed file-level import and re-export graph. Reports up to 50 cycles of at most 12 files each. An empty list means no cycle was found within those bounds."
     )]
     async fn code_rag_cycles(
         &self,
@@ -817,7 +816,7 @@ impl CodeRagServer {
     }
 
     #[tool(
-        description = "Re-ingest the repo into the LanceDB index. Defaults to incremental mode — only files whose content_hash changed are re-embedded (typically single-digit seconds). Pass `mode: \"full\"` to wipe and rebuild the project's chunks from scratch (tens of seconds; use when the index looks corrupted). After a live edit, ask for `code_rag_reindex` to make the change visible to search; for a one-shot lookup of a just-edited symbol, prefer Grep."
+        description = "Update the LanceDB index from the checkout. The default incremental mode reconciles new, changed and deleted content. Use full for the first index or to rebuild it. Edits become visible to search after indexing."
     )]
     async fn code_rag_reindex(
         &self,
@@ -895,14 +894,10 @@ impl CodeRagServer {
 #[derive(Debug, Deserialize, JsonSchema, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum ReindexMode {
-    /// Diff against the existing index — only re-embed files whose
-    /// content_hash changed. Fast (single-digit seconds for a one-file
-    /// edit). The default; use this after live edits in a session.
+    /// Reconcile new, changed and deleted content after edits. This is the default.
     #[default]
     Incremental,
-    /// Wipe the project's chunks and re-embed everything from scratch.
-    /// Slower (tens of seconds) but the recovery path when the index
-    /// looks corrupted or the chunk-derivation pipeline has changed.
+    /// Build the initial index or replace existing project chunks with a full ingest.
     Full,
 }
 
@@ -997,20 +992,7 @@ async fn main() -> Result<()> {
 
     tracing::info!(db_path = %cli.db_path, "starting code-rag MCP server");
 
-    // AppState::from_config wires up an LlmClient whose constructor panics if
-    // GEMINI_API_KEY is unset. The MCP surface never calls the LLM (Claude
-    // Code is the LLM — we're only the retriever), so inject a placeholder if
-    // the user hasn't set one. External users shouldn't need an API key to
-    // run retrieval. SAFETY: set_var is safe here because it runs before any
-    // other thread is spawned by tokio::main's runtime.
-    if std::env::var_os("GEMINI_API_KEY").is_none() {
-        // SAFETY: single-threaded at this point; no other reader of the env.
-        unsafe {
-            std::env::set_var("GEMINI_API_KEY", "unused-mcp-does-not-call-llm");
-        }
-    }
-
-    let state = AppState::from_config(&cli.db_path, &cli.model, !cli.no_rerank)
+    let state = AppState::local(&cli.db_path, !cli.no_rerank)
         .await
         .map_err(|e| anyhow::anyhow!("AppState init failed: {e}"))?;
 
@@ -1047,12 +1029,12 @@ const DEFAULT_CONFIG: &str = "\
 #   - writes `.claude/skills/code-rag.md`
 #   - registers `code-rag` in `.mcp.json` (merging with any existing servers)
 #   - appends `.code-rag-mcp/` to `.gitignore`
-# The first ingest happens later, automatically — when you open Claude Code
-# in the target directory and ask any conceptual question.
+# Open Claude Code in the target directory and ask it to run code_rag_reindex
+# with mode full to build the initial index.
 
 # REQUIRED. Path to the repo (or umbrella folder) you want indexed.
 # Examples:
-#   target_path: .                              # the dir the exe is in
+#   target_path: .                              # current working directory
 #   target_path: C:/Users/me/projects/my-repo
 #   target_path: /home/me/projects/my-repo
 target_path: .
@@ -1189,8 +1171,7 @@ fn run_yaml_setup() -> Result<()> {
     println!();
     println!("Setup complete. Next:");
     println!("  1. Open Claude Code in {}.", target.display());
-    println!("  2. Ask any conceptual question — the skill instructs the agent to run");
-    println!("     `code_rag_reindex mode=full` for the initial ingest automatically.");
+    println!("  2. Ask it to run code_rag_reindex with mode full to build the initial index.");
     println!();
     println!("(Re-run this exe any time to re-apply the config.)");
 

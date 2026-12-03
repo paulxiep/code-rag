@@ -12,6 +12,7 @@
 // live with the rest of the app.
 
 let state = null;
+let generation = 0;
 
 const LEGEND_SLOTS = 8;
 // Edge dash by dominant relation; precedence must match the artifact contract:
@@ -63,12 +64,14 @@ function nodeRadius(degree, maxDegree) {
 }
 
 window.__codeRagGraphInit = async function (canvas, dataJson, onNodeClick) {
+    window.__codeRagGraphDestroy();
+    const requestedGeneration = generation;
     const [force, selection, zoomMod] = await Promise.all([
         import("https://cdn.jsdelivr.net/npm/d3-force@3/+esm"),
         import("https://cdn.jsdelivr.net/npm/d3-selection@3/+esm"),
         import("https://cdn.jsdelivr.net/npm/d3-zoom@3/+esm"),
     ]);
-    window.__codeRagGraphDestroy();
+    if (requestedGeneration !== generation) return false;
 
     const data = JSON.parse(dataJson);
     const nodes = data.nodes.map((n) => ({ ...n }));
@@ -192,6 +195,7 @@ window.__codeRagGraphInit = async function (canvas, dataJson, onNodeClick) {
 };
 
 window.__codeRagGraphDestroy = function () {
+    generation += 1;
     const s = state;
     if (!s) return;
     state = null;

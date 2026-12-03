@@ -84,11 +84,11 @@ jobs:
           ls -la crates/code-rag-ui/static/viz/
 
       - name: Build WASM (standalone mode)
-        env:
-          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
-        run: |
-          rm -rf crates/code-rag-ui/dist
-          trunk build --release --features standalone --public-url /code-rag/ --dist crates/code-rag-ui/dist crates/code-rag-ui/index.html
+        working-directory: crates/code-rag-ui
+        run: trunk build --release --features standalone --public-url /code-rag/
+
+      - name: Verify packaged source paths and graph anchors against the cloned repositories
+        run: python3 .github/scripts/check_pages_index.py crates/code-rag-ui/dist/static /tmp/targets
 
       - name: Setup Pages
         uses: actions/configure-pages@v4

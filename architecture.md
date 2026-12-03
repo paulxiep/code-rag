@@ -1,6 +1,44 @@
-# CodeRAG: Architecture & Technical Design
+# CodeRAG architecture and technical design
 
-A formal architecture document for the CodeRAG system, enforcing **Declarative**, **Modular**, and **Separation of Concerns** principles.
+## Current architecture
+
+CodeRAG builds a searchable index from source repositories. Its chat interfaces retrieve evidence, pack it into a bounded prompt and generate an answer with Liquid LFM3-1.7B. Its MCP interface returns retrieval and topology data to the calling agent. [Workspace manifest](Cargo.toml) · [Answer provider selection](crates/code-rag-ui/public/liquid/model.mjs)
+
+| Entry point | Retrieval and evidence | Answer generation |
+| --- | --- | --- |
+| GitHub Pages | The standalone Leptos application searches the exported index in the browser. For selected retrieved files it can read source at the ingested Git revision. | The page becomes interactive first. A Web Worker loads the Q4F16 ONNX export and runs it with a WebGPU adapter supporting `shader-f16`. |
+| Server-backed web UI | Axum serves the UI. `POST /chat/prepare` retrieves from LanceDB and returns the prompt, source rows and classified intent. | The UI runs the same browser worker used by Pages. |
+| Headless HTTP | `POST /chat` retrieves and prepares the answer on the server. `GET /projects` and `GET /health` expose index and service information. | The native `LlmClient` runs the model's CPU Q4 export in a reusable Node worker. |
+| MCP over stdio | `code-rag-mcp` searches its local index, traverses relationships, reports topology and can invoke its embedded ingestion command. | The calling agent uses the returned evidence in its own answer. |
+
+The browser and native adapters share one model selector. The browser fetches pinned model files from Hugging Face and ONNX/tokenizer support assets from a CDN, verifies the bytes and attempts to cache them. Local CPU inference uses the native cache selected by `LOCAL_MODEL_CACHE_DIR`. Google integrations remain available to explicit callers through the `legacy-gemini` feature. The default chat paths require no Google login or API key. [Browser assets](crates/code-rag-ui/public/liquid/liquid-assets.mjs) · [Native adapter](crates/code-rag-llm/src/lib.rs) · [HTTP routes](src/api/mod.rs)
+
+### Index and query path
+
+1. `code-rag-ingest` parses Rust, Python, TypeScript/TSX and Go, embeds indexed material with BGE-small-en-v1.5 and persists it in LanceDB. The index includes code, README, crate, module, folder, file and topology-cluster records. `code-raptor` builds the topology and its reports and visualizations. [Ingestion](crates/code-rag-ingest/src) · [Topology](crates/code-raptor/src)
+2. The native retriever and the browser's standalone adapter use the engine's intent routing, ranking and context algorithms. The routing policy selects dense, lexical, file or other retrieval arms. Cross-encoder reranking uses MS MARCO MiniLM when enabled. The native chat server defaults to reranking off (`ENABLE_RERANKER=true` enables it). MCP starts with reranking enabled unless passed `--no-rerank`. [Retrieval core](crates/code-rag-core/src/retriever.rs) · [Intent and routing](crates/code-rag-engine/src/intent.rs) · [Server defaults](src/main.rs) · [MCP CLI](crates/code-rag-mcp/src/main.rs)
+3. Grounding uses rows from the completed retrieval. On Pages, the source manifest maps projects to the repository commits actually ingested. The browser can read files represented by those rows and pack relevant line ranges alongside the indexed evidence. A graph file click scopes the question to that file's project and path. The answer's source cards and verified inline citations reference the evidence displayed in that answer. [Packing](crates/code-rag-engine/src/context.rs) · [Standalone retrieval](crates/code-rag-ui/src/standalone_api.rs) · [Source links](crates/code-rag-ui/src/source_links.rs)
+
+### Runtime boundaries and distribution
+
+| Component | Responsibility |
+| --- | --- |
+| `code-rag-types`, `code-rag-engine` | Shared data types and I/O-free retrieval, graph, grounding and packing algorithms used on native and WASM targets. |
+| `code-rag-store`, `code-rag-core` | Native model/storage adapters, service interfaces, shared application state and native retrieval. |
+| `code-rag-llm`, `code-rag-chat` | Native generation adapter, HTTP service and retrieval quality harness. |
+| `code-rag-ingest`, `code-raptor` | Indexing CLI and topology library. |
+| `code-rag-ui`, `code-rag-mcp` | Browser application and separately distributed stdio server. |
+
+Docker Compose performs ingestion as a separate job and mounts the resulting database for the query server. Caravan describes five backend interfaces that can be placed independently. Browser workers and Pages hosting are configured by the UI and Pages build. [Ingest Compose](docker-compose-ingest.yaml) · [Chat Compose](docker-compose.yaml) · [Caravan deployment descriptor](caravan.yaml)
+
+The Pages workflow clones the configured repositories and portfolio workspace, ingests and exports the static index, stages per-project graph artifacts and builds Trunk with the `/code-rag/` public base. Before upload it checks export paths and graph anchors against the checkouts and writes the revision manifest. A separate release workflow packages the MCP executable and setup materials for Linux, macOS and Windows. [Pages workflow](.github/workflows/gh-pages.yml) · [Source verification](.github/scripts/check_pages_index.py) · [MCP release guide](docs/release.md)
+
+## February–March 2026 design record
+
+The original diagrams, interfaces, configuration proposals and timings below describe the V1/V2 implementation. They predate the ingest/topology split, Caravan integration, local answer model and revised Pages evidence pipeline.
+
+<details>
+<summary>Original V1/V2 design, decisions and measurements</summary>
 
 ---
 
@@ -8,13 +46,13 @@ A formal architecture document for the CodeRAG system, enforcing **Declarative**
 
 ### 1.1 Document Purpose
 
-This document serves as the authoritative technical reference for the CodeRAG system architecture. It is intended for:
+This design record described the system for the following audiences.
 
 - **Contributors**: Understanding system structure before implementing features
 - **Reviewers**: Evaluating architectural decisions and code quality
 - **Portfolio Reviewers**: Assessing technical design capabilities
 
-This is a living document that evolves with the codebase. For feature roadmap, see [development_plan.md](../development_plan.md). For vision and differentiation, see [project-vision.md](../project-vision.md).
+The roadmap and project vision were maintained separately. [Development plan](development_plan.md) · [Project vision](project-vision.md)
 
 ### 1.2 System Summary
 
@@ -410,7 +448,7 @@ Rich, structured retrieval amplifies *any* model—cheap or frontier. By offload
 
 ### 4.1 code-rag-types — Domain Types
 
-**Location:** [crates/code-rag-types/src/lib.rs](../crates/code-rag-types/src/lib.rs)
+**Location:** [crates/code-rag-types/src/lib.rs](crates/code-rag-types/src/lib.rs)
 
 These types define the contract between producer (code-raptor) and consumer (code-rag-chat). They contain **no business logic**, only serde serialization.
 
@@ -493,7 +531,7 @@ pub struct ModuleDocChunk {
 
 ### 4.2 code-rag-store — Embedding & Storage
 
-**Location:** [crates/code-rag-store/src/](../crates/code-rag-store/src/)
+**Location:** [crates/code-rag-store/src/](crates/code-rag-store/src/)
 
 #### Embedder (embedder.rs)
 
@@ -841,7 +879,7 @@ The LanceDB schema is the **sole coupling point** between code-raptor and code-r
 
 ### 4.4 code-raptor — Ingestion Pipeline
 
-**Location:** [crates/code-raptor/src/](../crates/code-raptor/src/)
+**Original location** was the ingestion code under `crates/code-raptor/src/`. [Current ingestion crate](crates/code-rag-ingest/src/)
 
 #### LanguageHandler Trait (V1.2)
 
@@ -953,7 +991,7 @@ pub async fn run_export(db_path: &str, output: &str) -> Result<()>;
 
 ### 4.5 code-rag-engine — Pure Algorithms
 
-**Location:** [crates/code-rag-engine/src/](../crates/code-rag-engine/src/)
+**Location:** [crates/code-rag-engine/src/](crates/code-rag-engine/src/)
 
 This crate contains all platform-agnostic RAG algorithms. It has **no I/O**, **no HTTP**, and compiles to both native and `wasm32-unknown-unknown`. Both Docker (code-rag-chat) and GitHub Pages (code-rag-ui standalone) use the same algorithms.
 
@@ -1048,7 +1086,7 @@ pub struct RetrievalConfig {
 
 ### 4.6 code-rag-chat — Query Interface (Root Crate)
 
-**Location:** [src/](../src/)
+**Location:** [src/](src/)
 
 The root crate's `engine/` module re-exports from `code-rag-engine` and adds I/O-bound components (scored LanceDB search, Gemini API client). Only `retriever.rs` and `generator.rs` are local; everything else comes from `code-rag-engine`.
 
@@ -1106,7 +1144,7 @@ pub async fn retrieve(
 
 ### 4.7 code-rag-ui — Frontend
 
-**Location:** [crates/code-rag-ui/](../crates/code-rag-ui/)
+**Location:** [crates/code-rag-ui/](crates/code-rag-ui/)
 
 Leptos 0.8 CSR app built with `trunk`. Feature-gated for two deployment modes:
 
@@ -1137,7 +1175,7 @@ Leptos 0.8 CSR app built with `trunk`. Feature-gated for two deployment modes:
 
 ### 5.1 Current State (Hardcoded)
 
-Currently, configuration values are hardcoded in [crates/code-rag-engine/src/config.rs](../crates/code-rag-engine/src/config.rs):
+Currently, configuration values are hardcoded in [crates/code-rag-engine/src/config.rs](crates/code-rag-engine/src/config.rs):
 
 ```rust
 impl Default for RetrievalConfig {
@@ -1229,7 +1267,7 @@ Current environment configuration (`.env`):
 
 ### 6.1 Adding New Languages
 
-**Location:** [crates/code-raptor/src/ingestion/languages/](../crates/code-raptor/src/ingestion/languages/)
+**Location:** [Language handlers in the current ingestion crate](crates/code-rag-ingest/src/ingestion/languages/)
 
 Since V1.2, language support uses the `LanguageHandler` trait — no enum, no match arms. Adding a new language is fully additive:
 
@@ -1863,9 +1901,9 @@ Extract `code-rag-engine` as a pure Rust crate with no I/O. `IntentClassifier::b
 
 ### B. References
 
-- [development_plan.md](../development_plan.md) - V1-V3 roadmap + Tracks A/B/C
-- [project-vision.md](../project-vision.md) - Full improvement ideas and differentiation
-- [development_log.md](../development_log.md) - Version history (V0.1 through GitHub Pages demo)
+- [development_plan.md](development_plan.md) - V1-V3 roadmap + Tracks A/B/C
+- [project-vision.md](project-vision.md) - Full improvement ideas and differentiation
+- [development_log.md](development_log.md) - Version history (V0.1 through GitHub Pages demo)
 - [LanceDB Documentation](https://lancedb.github.io/lancedb/)
 - [FastEmbed](https://github.com/qdrant/fastembed)
 - [tree-sitter](https://tree-sitter.github.io/tree-sitter/)
@@ -1877,3 +1915,5 @@ Extract `code-rag-engine` as a pure Rust crate with no I/O. `IntentClassifier::b
 | 0.1 | 2026-02-01 | Initial architecture document |
 | 0.2 | 2026-02-07 | V1 completion: updated coderag-types with V1.1 fields (chunk_id, content_hash, embedding_model_version), fixed project_name to String, updated LanceDB schema (List\<UTF8\> dependencies, V1.1 columns), replaced SupportedLanguage enum with LanguageHandler trait (V1.2), added reconcile.rs for incremental ingestion (V1.3), added TypeScript support (V1.4), updated docstring extraction (V1.5). V2 design: added intent classification + routing to engine components (V2.2/V2.3), updated query pipeline with classify → route steps, updated format_code_for_embedding with calls parameter (V2.1), updated EngineConfig with intent + routing fields. |
 | 0.3 | 2026-03-29 | Major restructuring: updated from 4-crate to 6-crate workspace. Added `code-rag-engine` (pure algorithms, wasm32-compatible) and `code-rag-ui` (Leptos WASM frontend). Replaced htmx/Askama with Leptos SPA. Updated all crate names (`portfolio-rag-chat` → `code-rag-chat`, `coderag-store` → `code-rag-store`, `coderag-types` → `code-rag-types`). Updated intent classification from keyword-based to embedding-based (cosine similarity). Added GitHub Pages standalone deployment mode. Added ADR-007 (Leptos), ADR-008 (shared engine crate). Updated all diagrams, component layouts, AppState, query pipeline, and extension points. |
+
+</details>

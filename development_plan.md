@@ -2,7 +2,7 @@
 
 Ideated with LLM assistance, structured for agile-friendly milestones.
 
-Refer to [project vision](project-vision.md) for full improvement ideas and [architecture](architecture.md) for technical design.
+The implementation has reached V3.3, A1–A4, B1–B5, C1–C3 and R0–R5. A5 (repo summaries) was retired after evaluation. V3.4 (embedding-model evaluation) and Track D (generated documentation and types) are proposals. The milestone sections retain their original goals, estimates and acceptance criteria. See the [development log](development_log.md), [project vision](project-vision.md) and [current architecture](architecture.md).
 
 ---
 
@@ -27,8 +27,8 @@ Every implementation decision should be evaluated against these three principles
 | Principle | Meaning | Example |
 |-----------|---------|---------|
 | **Declarative** | Describe *what*, not *how*. Config over code. Data-driven behavior. | Chunk types declare their schema; retrieval strategies defined by config, not hardcoded. Intent routing rules are data, not if-else chains. |
-| **Modular** | Components are self-contained, swappable, and independently testable. | The indexer (`code-rag-ingest`) and code-rag-chat share no code, only LanceDB schema. code-rag-engine compiles to both native and wasm32. Swap HDBSCAN for hierarchical clustering without touching summarization. |
-| **SoC** (Separation of Concerns) | Each module has ONE job. No god objects. Clear boundaries. | code-rag-ingest = indexing. code-raptor = topology (Track R). code-rag-chat = querying. code-rag-engine = algorithms. code-rag-ui = frontend. Types live in code-rag-types. No crate does two things. (The `code-raptor` name moves from the indexer to the topology engine at Track R R0.) |
+| **Modular** | Components are independently testable. | Ingestion and native retrieval share types and storage interfaces. The same retrieval and context-packing algorithms compile for native Rust and browser WASM. |
+| **SoC** (Separation of Concerns) | Each component has an explicit responsibility. | `code-rag-ingest` parses repositories, `code-raptor` builds topology and `code-rag-ui` presents results. |
 
 **Before writing code, ask:**
 1. Am I describing behavior or implementing mechanics? (Declarative)
@@ -57,19 +57,17 @@ code-rag-ingest (producer)      code-rag-chat (consumer)
               [LanceDB Schema]
               - CodeChunk (function-level)
               - ReadmeChunk, CrateChunk, ModuleDocChunk
-              - FolderChunk (A, future)
-              - FileChunk (A, future)
-              - ClusterChunk (R, future)
-              - CallEdge (C1, future)
-              - GraphEdge (R, future)
+              - FolderChunk, FileChunk
+              - ClusterChunk (persisted, retrieval disabled by default)
+              - Call edges, typed relation edges, community assignments
 
 code-rag-engine (shared pure algorithms, no I/O)
     ▲ used by code-rag-chat (native)
     ▲ used by code-rag-ui (WASM, standalone mode)
 
 code-rag-ui (Leptos WASM frontend)
-    [default]    → HTTP API → code-rag-chat
-    [standalone] → in-browser RAG (transformers.js + code-rag-engine)
+    [default]    → POST /chat/prepare → native retrieval → browser Liquid generation
+    [standalone] → Pages index → browser retrieval and source reads → browser Liquid generation
 ```
 
 ---
@@ -391,6 +389,8 @@ For portfolio demonstrations, hirers ask architecture questions first:
 
 ### V2.5: GitHub Pages Demo + Engine Extraction [COMPLETE]
 
+This section records the March release. In the current Pages build, Liquid generates answers on the visitor's device. Google sign-in and Gemini are available to explicit legacy integrations. The current native and Pages paths are documented in the [technical summary](docs/technical_summary.md).
+
 **Goal:** Deploy fully static demo to GitHub Pages. Run entire RAG pipeline in-browser via WASM.
 
 **New crate: `code-rag-engine`**
@@ -403,8 +403,7 @@ For portfolio demonstrations, hirers ask architecture questions first:
 
 **New feature: `code-rag-ui --features standalone`**
 - In-browser RAG: transformers.js embeddings, brute-force L2 search, code-rag-engine classification + context
-- `standalone_api.rs`: full pipeline (with Gemini) + rag-only (without LLM, works unauthenticated)
-- `auth.rs`: OAuth2 PKCE flow, API key input, localStorage persistence
+- At V2.5, `standalone_api.rs` offered Gemini answers or retrieval alone. The original `auth.rs` handled OAuth2 PKCE and API key input.
 - `embedder.rs`: wasm-bindgen bridge to transformers.js via `window.__codeRagEmbedQuery()`
 
 **New subcommand: `code-rag-ingest export`**
@@ -743,7 +742,7 @@ Provenance tagging, collision-safe merge, reserved graph slots / SOTA routing. F
 
 - **Crates:** code-rag-engine (graph), code-rag-chat (server retriever), code-rag-ui (WASM standalone)
 
-See [C2.md](C2.md) for full design.
+See the [C2 implementation and measurements](development_log.md#2026-04-09-c2--graph-result-protection-sota-routing--soft-reserve).
 
 ---
 
@@ -757,7 +756,7 @@ Extract comparators, per-entity fetch, RRF merge. Fixes flat `code_limit` lettin
 
 - **Crates:** code-rag-engine (intent, fusion, comparison helper, MMR fallback)
 
-See [C3.md](C3.md) for full design.
+See the [C3 implementation and measurements](development_log.md#2026-04-09-c3--comparison-query-decomposition-per-comparator-rrf-fusion).
 
 ---
 
@@ -813,7 +812,7 @@ Independent track. Can run in parallel with Tracks A, B, C. Only prerequisite is
 
 **Consequence:** the original hard dependency on Track D is **removed** — template cluster summaries need no LLM (LLM summaries become an optional upgrade). Track A hierarchy is still needed only for R5 (architecture comparison).
 
-**Crate move (R0):** the marquee `code-raptor` name moves to the topology engine; today's `code-raptor` (parser/ingester) is renamed `code-rag-ingest`. Ingestion *writes* edges; the new `code-raptor` *reads* them to build the topology. See [R.md §3](R.md).
+R0 renamed the parser and ingester to `code-rag-ingest`. The `code-raptor` crate now reads indexed chunks and edges to build topology. See the [Track R design](R.md).
 
 **Estimated effort (neutral sizing, not a schedule; ~22 working days ≈ 1 eng-month):**
 

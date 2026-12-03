@@ -17,7 +17,6 @@ const SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Deserialize)]
 pub struct VizMeta {
     pub schema_version: u32,
-    #[allow(dead_code)]
     pub project: String,
     pub node_total: usize,
     pub edge_total: usize,
@@ -109,6 +108,12 @@ pub async fn fetch_viz(project: &str) -> Result<(String, VizMeta), VizFetchError
         return Err(VizFetchError::Other(format!(
             "Unsupported viz schema v{} (expected v{SCHEMA_VERSION})",
             meta.schema_version
+        )));
+    }
+    if meta.project != project {
+        return Err(VizFetchError::Other(format!(
+            "Expected topology for {project}, received {}",
+            meta.project
         )));
     }
     Ok((text, meta))

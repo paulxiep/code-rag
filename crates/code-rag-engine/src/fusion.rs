@@ -11,6 +11,8 @@ use std::collections::HashMap;
 /// Each list contributes `1 / (k + rank + 1)` per chunk; scores sum across
 /// lists so chunks found by multiple arms rank higher than chunks found by
 /// only one. Input scores are ignored — only rank within each list matters.
+/// Equal fused scores are ordered by chunk ID so downstream graph queries
+/// that use the first candidate get the same starting point on every run.
 ///
 /// `k=60` is the canonical RRF constant from the original paper.
 pub fn rrf_fuse<T, F>(lists: &[Vec<(T, f32)>], k: usize, id_fn: F) -> Vec<(T, f32)>
@@ -29,14 +31,17 @@ where
     }
 
     let mut fused: Vec<(T, f32)> = scores.into_values().collect();
-    fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    fused.sort_by(|(a, a_score), (b, b_score)| {
+        b_score
+            .total_cmp(a_score)
+            .then_with(|| id_fn(a).cmp(id_fn(b)))
+    });
     fused
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn test_rrf_fuse_basic() {
@@ -54,11 +59,20 @@ mod tests {
         let text_results = vec![("b", 5.0)];
 
         let fused = rrf_fuse(&[vec_results, text_results], 60, |s: &&str| s);
-        assert_eq!(fused.len(), 2);
-        // Same RRF score (both rank 0), order is arbitrary but both present
-        let ids: HashSet<&str> = fused.iter().map(|(id, _)| *id).collect();
-        assert!(ids.contains("a"));
-        assert!(ids.contains("b"));
+        assert_eq!(fused, vec![("a", 1.0 / 61.0), ("b", 1.0 / 61.0)]);
+    }
+
+    #[test]
+    fn reversed_arm_ranks_choose_the_same_graph_anchor() {
+        // The stock dual-vector question puts its two top candidates at
+        // opposite ranks in the body and BM25 arms, giving equal RRF scores.
+        let body = vec![("b", 9.0), ("a", 8.0), ("0", 7.0)];
+        let bm25 = vec![("a", 3.0), ("b", 2.0)];
+        let tied = 1.0 / 61.0 + 1.0 / 62.0;
+        for lists in [[body.clone(), bm25.clone()], [bm25, body]] {
+            let fused = rrf_fuse(&lists, 60, |s| s);
+            assert_eq!(fused, vec![("a", tied), ("b", tied), ("0", 1.0 / 63.0)]);
+        }
     }
 
     #[test]

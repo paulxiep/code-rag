@@ -1,5 +1,7 @@
 # code-rag MCP server + Claude Code Skill — implementation plan
 
+**Historical plan, April 2026.** The phases, timing estimates and proposed benchmarks below record the original goals. The shipped stdio server exposes nine tools, including incremental reindexing and four topology tools. The [MCP server guide](crates/code-rag-mcp/README.md) documents setup, CLI modes and response formats. The [bundled skill](crates/code-rag-mcp/skills/code-rag.md) describes how to use them.
+
 ## Context
 
 Tracks A1–A4, B1–B5, and C1–C3 are complete. A5 (repo summaries) remains planned but is not a prerequisite for MCP work — `code_rag_overview` already routes README/crate/folder/module_doc chunks via A2+A3. The retrieval brain (4-intent routing, hybrid+rerank, call graph, comparison decomposition) is mature. Goal is portfolio + learning: test best-practice insights from other MCP code-RAG servers against our own retriever, and ship a deployable app you can point at any single repo, ingest it, and use as a Claude Code Skill.
@@ -31,10 +33,10 @@ Post-A4 harness numbers that motivate this: relationship 0.38 → 0.59 (+0.21), 
 
 **Size:** small. 1–2 days.
 
-The original writeup's "weakest link." Ingestion still assumes a parent folder with sibling projects ([README.md:10-20](README.md#L10-L20)). Must work against `.` before any MCP tool ships.
+The original writeup's "weakest link." Ingestion still assumes a parent folder with sibling projects ([README.md:10-20](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/README.md?plain=1#L10-L20)). Must work against `.` before any MCP tool ships.
 
 **Changes:**
-- [crates/code-raptor/src/main.rs](crates/code-raptor/src/main.rs) — add `--single-repo` flag (or auto-detect when `--project-name` is set and no sibling folders exist). When set, chunk paths are repo-relative forward-slash without a portfolio-project prefix.
+- [crates/code-raptor/src/main.rs at plan time](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/crates/code-raptor/src/main.rs) — add `--single-repo` flag (or auto-detect when `--project-name` is set and no sibling folders exist). When set, chunk paths are repo-relative forward-slash without a portfolio-project prefix.
 - Verify [crates/code-rag-store](crates/code-rag-store/) and [crates/code-rag-ui](crates/code-rag-ui/) WASM export work on single-repo indexes (path strings are opaque to retrieval — should be transparent).
 - Run the existing harness against a single-repo index of this repo to confirm no regression vs. the portfolio ingest.
 - Update [README.md](README.md) with the single-repo flow as the MCP deployment path.
@@ -60,15 +62,15 @@ Prove the wire-up works end-to-end before investing in the full tool surface.
 **Build:**
 - New binary: `crates/code-rag-mcp/src/main.rs` (or `src/bin/code-rag-mcp.rs`), add `[[bin]]` entry in [Cargo.toml](Cargo.toml).
 - Stdio MCP server using the SDK chosen in the prerequisite above.
-- Reuses the same `AppState` setup as [src/api/handlers.rs:42](src/api/handlers.rs#L42): LanceStore, Embedder, Reranker, IntentClassifier, CallGraph.
+- Reuses the same `AppState` setup as [src/api/handlers.rs:42](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/src/api/handlers.rs#L42): LanceStore, Embedder, Reranker, IntentClassifier, CallGraph.
 - **Process model:** decide single-request-at-a-time vs concurrent. LanceDB and the reranker ONNX session both need an explicit choice (mutex vs pool). One sentence in the binary's comments is enough; surfacing the decision is what matters.
 - Exposes **one** tool for now:
-  - `code_rag_search(query: string, intent?: "overview"|"implementation"|"relationship"|"comparison")` — wraps [retriever::retrieve](src/engine/retriever.rs) minus LLM. Mirrors the no-LLM pattern at [standalone_api.rs:41](crates/code-rag-ui/src/standalone_api.rs#L41) (`send_chat_rag_only`).
-  - Returns `Vec<SourceInfo>` from [src/api/dto.rs:22](src/api/dto.rs#L22), serialized as MCP tool result content with 30-line excerpts + `chunk_id` + `path:line` + `relevance`.
+  - `code_rag_search(query: string, intent?: "overview"|"implementation"|"relationship"|"comparison")` — wraps [retriever::retrieve](src/engine/retriever.rs) minus LLM. Mirrors the no-LLM pattern at [standalone_api.rs:41](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/crates/code-rag-ui/src/standalone_api.rs#L41) (`send_chat_rag_only`).
+  - Returns `Vec<SourceInfo>` from [src/api/dto.rs:22](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/src/api/dto.rs#L22), serialized as MCP tool result content with 30-line excerpts + `chunk_id` + `path:line` + `relevance`.
 - **`chunk_id` plumbing (promoted from Phase 2 — must land in this phase):**
   - `chunk_id: String` already exists on every chunk type in [crates/code-rag-types/src/lib.rs](crates/code-rag-types/src/lib.rs) (deterministic SHA-based via `deterministic_chunk_id`), but is **dropped during flatten**.
-  - Add `chunk_id: String` to `FlatChunk` at [crates/code-rag-engine/src/retriever.rs:187-194](crates/code-rag-engine/src/retriever.rs#L187-L194) and populate during `flatten()`.
-  - Mirror onto `SourceInfo` at [src/api/dto.rs:22](src/api/dto.rs#L22).
+  - Add `chunk_id: String` to `FlatChunk` at [crates/code-rag-engine/src/retriever.rs:187-194](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/crates/code-rag-engine/src/retriever.rs#L187-L194) and populate during `flatten()`.
+  - Mirror onto `SourceInfo` at [src/api/dto.rs:22](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/src/api/dto.rs#L22).
   - Verify the identical `chunk_id` appears in WASM `send_chat_rag_only` output for cross-surface consistency.
   - Why here, not Phase 2: this change cuts across the engine crate, the server DTO, and the WASM standalone API. Discovering it mid-Phase-2 (where `code_rag_neighbors` first needs it) would stall the full-tool-surface work. Land it with the spike.
 
@@ -183,12 +185,12 @@ The differentiator from a generic MCP RAG server. Produces the receipts.
 
 - [Cargo.toml](Cargo.toml) — add `[[bin]]` for `code-rag-mcp`
 - **new:** `crates/code-rag-mcp/src/main.rs` — stdio MCP server
-- [crates/code-raptor/src/main.rs](crates/code-raptor/src/main.rs) — `--single-repo` flag
+- [crates/code-raptor/src/main.rs at plan time](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/crates/code-raptor/src/main.rs) — `--single-repo` flag
 - [src/engine/retriever.rs](src/engine/retriever.rs) — wrap point (no changes)
 - [crates/code-rag-engine/src/graph.rs](crates/code-rag-engine/src/graph.rs) — `detect_direction`/`graph_augment` for `code_rag_graph` (no changes)
 - [crates/code-rag-engine/src/intent.rs](crates/code-rag-engine/src/intent.rs) — `classify`/`route` for auto intent (no changes)
-- [src/api/dto.rs:22](src/api/dto.rs#L22) — `SourceInfo` reused; may add `chunk_id` if missing
-- [crates/code-rag-ui/src/standalone_api.rs:41](crates/code-rag-ui/src/standalone_api.rs#L41) — pattern reference for no-LLM path
+- [src/api/dto.rs:22](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/src/api/dto.rs#L22) — `SourceInfo` reused; may add `chunk_id` if missing
+- [crates/code-rag-ui/src/standalone_api.rs:41](https://github.com/paulxiep/code-rag/blob/5aeb99f344d6eedf8b4797805270c933b2f8c59b/crates/code-rag-ui/src/standalone_api.rs#L41) — pattern reference for no-LLM path
 - **new:** `skills/code-rag.md` (or `.claude/skills/code-rag.md`) — shipped Skill
 - [README.md](README.md) — single-repo + MCP deployment docs
 - **new:** `docs/mcp-benchmark.md` — Phase 5 portfolio artifact

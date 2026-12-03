@@ -1611,6 +1611,9 @@ dependencies = [
  "async-trait",
  "code-rag-store",
  "rig-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -1687,6 +1690,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
+ "url",
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",

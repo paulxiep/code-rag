@@ -1,49 +1,29 @@
 # Cutting a code-rag-mcp release
 
-Releases are built by the manually-triggered [release.yml](../.github/workflows/release.yml) GitHub Action. You bump the version, push, click "Run workflow", and the Action builds the single `code-rag-mcp` binary for Linux/macOS/Windows on GitHub-hosted runners and creates a draft release with the zips attached. You smoke-test, then publish.
+The Release workflow builds the retrieval and topology MCP server. GitHub Pages has its own deployment workflow and model assets. [Release workflow](../.github/workflows/release.yml) · [Pages workflow](../.github/workflows/gh-pages.yml)
 
-## Per-release checklist
+## Prepare the release
 
-1. **Bump version** in [crates/code-rag-mcp/Cargo.toml](../crates/code-rag-mcp/Cargo.toml) — `version = "..."`. The `code-raptor` crate version doesn't ship in the release zip (it's only used as an internal lib by `code-rag-mcp`'s `ingest` subcommand), but bump it too if the orchestration changed materially so dev/harness work stays auditable.
+1. Set the MCP crate version, update the corresponding entry in `Cargo.lock`, and record the changes in the development log. Push the release commit to the intended branch. [MCP manifest](../crates/code-rag-mcp/Cargo.toml) · [Development log](../development_log.md)
+2. In GitHub Actions, select **Release → Run workflow** on the intended ref. Enter the version tag (for example `v0.1.0` for crate version `0.1.0`) and select **Create as draft**. The version input supplies the artifact names and release tag. Check the manifest and tag agree before dispatching.
+3. Wait for all three builds and the release job. The release job attaches the archives and their `.sha256` files and includes the checksum values in its release notes. [Repository releases](https://github.com/paulxiep/code-rag/releases)
 
-2. **Update [development_log.md](../development_log.md)** with a new entry (or extend the most recent if same milestone).
+## Verify a draft
 
-3. **Commit + push** to `main` (or your default branch).
+1. Download the archive for your platform and its `.sha256` file. Compare the archive's SHA-256 with the recorded value, then extract it to a persistent directory.
+2. Edit `code-rag-mcp.config.yaml` next to the executable. Set `target_path` to a scratch checkout and use `workspace: true` for a parent directory containing several projects. Run the executable with no arguments. If the template was missing, the first run creates it for editing.
+3. Inspect the target checkout. Setup merges a `code-rag` entry into `.mcp.json`, records the absolute executable path and index arguments, writes `.claude/skills/code-rag.md`, and adds `.code-rag-mcp/` to `.gitignore`. Rerun setup from the new location if the executable moves. [Setup implementation](../crates/code-rag-mcp/src/main.rs)
+4. Open the target in an MCP client, verify the `code-rag` tools are available and explicitly invoke `code_rag_reindex` with `mode: "full"` for the first ingest. Then call `code_rag_overview` and `code_rag_search` and check results reference that checkout. Setup writes the guidance as a flat Markdown file. Claude Code's directory-based skill layout uses `.claude/skills/code-rag/SKILL.md`.
+5. Publish the draft after the smoke tests pass.
 
-4. **Trigger the release workflow**:
-   - Go to Actions → "Release" on the left → "Run workflow".
-   - Type the version (e.g. `v0.1.0`) — must match what you bumped to in step 1.
-   - Leave "Create as draft" checked.
-   - Click "Run workflow".
+## Artifacts and runtime dependencies
 
-5. **Wait** for the build (~3-5 min for the matrix). When it finishes, a draft release appears at [releases](../releases).
+Each archive contains `code-rag-mcp` (or `.exe`), a setup YAML template, a generated `README.txt` and the repository license when present. The executable serves stdio requests, handles setup and includes the `ingest` subcommand. The bundled guidance is embedded at build time. [Guidance source](../crates/code-rag-mcp/skills/code-rag.md) · [License](../LICENSE)
 
-6. **Smoke-test** on a fresh dir or scratch machine:
-   - Download the zip for your platform from the draft release.
-   - Extract somewhere persistent. Verify `code-rag-mcp.config.yaml` is alongside the exe.
-   - Edit `code-rag-mcp.config.yaml`: set `target_path` to a non-portfolio test repo (and `workspace: true` if it's a parent folder of sub-projects).
-   - Double-click `code-rag-mcp` (or run with no args from a terminal). Verify it writes `.claude/skills/code-rag.md`, `.mcp.json`, and `.gitignore` entry into the target dir, then exits.
-   - (For Claude Code to find the binary) put `code-rag-mcp` on PATH or hand-edit the generated `.mcp.json` to use the absolute path.
-   - Open Claude Code in the test repo. Ask "what does this project do?" — verify the agent runs `code_rag_reindex mode=full` for the first ingest and answers via `code_rag_overview`.
+| Platform | Release target |
+| --- | --- |
+| Linux x86-64 | `x86_64-unknown-linux-gnu` |
+| macOS Apple silicon | `aarch64-apple-darwin` |
+| Windows x86-64 | `x86_64-pc-windows-msvc` |
 
-7. **Publish** the draft release. Done.
-
-## What ships in each zip
-
-- `code-rag-mcp(.exe)` — single binary. Serves MCP, runs setup, runs ingest. Subsumes the standalone `code-raptor` CLI for end users.
-- `code-rag-mcp.config.yaml` — setup config template. User edits `target_path` + optionally `workspace: true`, then runs the exe.
-- `LICENSE` — Apache-2.0 (skipped if absent at build time).
-- `README.txt` — install + first-run notes (generated by the workflow).
-
-The reranker ONNX model (~88 MB) is **not** bundled. The binary fetches it from HuggingFace on first run; offline users set `CODE_RAG_RERANKER_DIR` or pass `--no-rerank`.
-
-The Claude Code skill is **not** a separate file in the zip — it's embedded into the binary at compile time via `include_str!`, and the exe writes it into the user's target dir during setup. Skill source of truth: [crates/code-rag-mcp/skills/code-rag.md](../crates/code-rag-mcp/skills/code-rag.md). Updates to that file flow into the next release automatically.
-
-## Targets shipped today
-
-The release matrix covers:
-- `x86_64-unknown-linux-gnu`
-- `aarch64-apple-darwin` (Mac M-series)
-- `x86_64-pc-windows-msvc`
-
-Add Intel Mac (`x86_64-apple-darwin`) or other targets to the `matrix.include` list in [release.yml](../.github/workflows/release.yml) when there's user demand.
+Retrieval model weights are fetched or loaded from cache separately. Serving initializes BGE-small-en-v1.5 and, by default, the MS MARCO MiniLM cross-encoder. For offline use, prepare the BGE cache and either provide the reranker with `CODE_RAG_RERANKER_DIR` or add `--no-rerank` to the server arguments. MCP returns evidence to its client and does not load the chat answer model. [Embedding adapter](../crates/code-rag-store/src/embedder.rs) · [Reranker](../crates/code-rag-store/src/reranker.rs)

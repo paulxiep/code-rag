@@ -1,0 +1,13 @@
+# Compose builds from the portfolio directory. Send only the code-rag sources
+# used by this Dockerfile, including the pinned native dependency manifests.
+**
+!code-rag/Cargo.toml
+!code-rag/Cargo.lock
+!code-rag/src/**
+!code-rag/crates/*/Cargo.toml
+!code-rag/crates/*/src/**
+!code-rag/crates/code-rag-ui/index.html
+!code-rag/crates/code-rag-ui/style/**
+!code-rag/crates/code-rag-ui/public/**
+!code-rag/crates/code-rag-ui/static/**
+!code-rag/native-generation/package*.json

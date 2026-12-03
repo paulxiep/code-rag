@@ -12,6 +12,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check answer provider
+        run: node --test crates/code-rag-ui/tests/generation.test.mjs
+
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
@@ -31,6 +38,9 @@ jobs:
 
       - name: Install trunk
         run: cargo install trunk --locked
+
+      - name: Test retrieval and browser chat behavior
+        run: cargo test --locked -p code-rag-engine -p code-rag-ui --features code-rag-ui/standalone
 
       - name: Trunk build
         run: trunk build --release --features standalone --public-url /code-rag/ --dist /tmp/dist crates/code-rag-ui/index.html

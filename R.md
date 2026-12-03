@@ -1,8 +1,6 @@
 # Track R — Code Raptor: Emergent Code Topology
 
-Detailed design for Track R. The roadmap-level summary lives in
-[development_plan.md](development_plan.md); this document is the implementation
-plan.
+R0–R5 shipped. This document preserves the original design and records what shipped in each milestone’s result. The implementation uses deterministic Louvain partitioning and bounded import-cycle detection. Ingest persists cluster summaries, and the default chat retrieval routes keep the cluster arm disabled after evaluation. See the [current architecture](architecture.md) and the [development log](development_log.md) for implementation details.
 
 **Goal.** Let **Code Raptor** discover the *real* modules a codebase forms —
 bottom-up — by building an explicit relation topology over the code and
