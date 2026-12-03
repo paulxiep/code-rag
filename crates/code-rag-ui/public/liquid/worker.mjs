@@ -87,8 +87,12 @@ async function handle(data) {
             model = await loadModel({ platform: "browser", loadAsset, importModule, initializing: () => progress("Preparing local model", true) });
             self.postMessage({ type: "ready" });
         } else if (data.type === "generate") {
-            const report = progress => self.postMessage({ type: "generation-progress", id: data.id, progress });
-            report({ phase: "tokenize" });
+            // Older clients treat any message with their request ID as the final
+            // answer. Only send intermediate messages to clients that opt in.
+            const report = data.reportProgress === true
+                ? progress => self.postMessage({ type: "generation-progress", id: data.id, progress })
+                : undefined;
+            report?.({ phase: "tokenize" });
             const answer = await model.generate(data.prompt, report);
             self.postMessage({ type: "answer", id: data.id, answer });
         }

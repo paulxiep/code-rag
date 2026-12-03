@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { createGenerator } from "../public/liquid/generator.js";
 import { createDecoder, formatChat } from "../public/liquid/liquid-decoder.mjs";
 import { loadModel } from "../public/liquid/liquid-browser.mjs";
@@ -135,6 +136,67 @@ class TestWorker {
     send(data) { this.onmessage({ data }); }
 }
 
+test("a versioned generator starts a worker with the same protocol URL", async t => {
+    const original = globalThis.Worker;
+    t.after(() => { if (original) globalThis.Worker = original; else delete globalThis.Worker; });
+    let workerUrl;
+    globalThis.Worker = class extends TestWorker {
+        constructor(url) { super(); workerUrl = url; }
+    };
+    const { createGenerator } = await import("../public/liquid/generator.js?protocol=test");
+    const generator = createGenerator();
+    t.after(() => generator.dispose());
+    assert.equal(workerUrl.href, new URL("../public/liquid/worker.mjs?protocol=test", import.meta.url).href);
+});
+
+test("the browser worker sends only a terminal answer to legacy clients and progress to callers that opt in", { timeout: 5000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "code-rag-browser-worker-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    for (const name of ["worker.mjs", "assets.mjs"]) {
+        await copyFile(new URL("../public/liquid/" + name, import.meta.url), join(dir, name));
+    }
+    await writeFile(join(dir, "model.mjs"), `
+        export const assets = {};
+        export const modelName = "test model";
+        export async function loadModel() {
+            return { async generate(prompt, report) {
+                report?.({ phase: "decode", completed: 1 });
+                return "answer for " + prompt;
+            } };
+        }
+    `);
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "self");
+    const scope = {};
+    Object.defineProperty(globalThis, "self", { configurable: true, value: scope });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, "self", previous);
+        else delete globalThis.self;
+    });
+    await import(pathToFileURL(join(dir, "worker.mjs")).href);
+    function exchange(data) {
+        const frames = [];
+        return new Promise(resolve => {
+            scope.postMessage = frame => {
+                frames.push(frame);
+                if (["ready", "answer", "error"].includes(frame.type)) resolve(frames);
+            };
+            scope.onmessage({ data });
+        });
+    }
+    assert.equal((await exchange({ type: "load" })).at(-1).type, "ready");
+    // The shipped legacy handler settles its promise on the first frame with this ID.
+    const legacy = await exchange({ type: "generate", id: 1, prompt: "legacy client" });
+    assert.deepEqual(legacy.filter(frame => frame.id === 1), [
+        { type: "answer", id: 1, answer: "answer for legacy client" },
+    ]);
+    const optedIn = await exchange({ type: "generate", id: 2, prompt: "current client", reportProgress: true });
+    assert.deepEqual(optedIn, [
+        { type: "generation-progress", id: 2, progress: { phase: "tokenize" } },
+        { type: "generation-progress", id: 2, progress: { phase: "decode", completed: 1 } },
+        { type: "answer", id: 2, answer: "answer for current client" },
+    ]);
+});
+
 test("the app can submit during warm-up and receive correlated answers", async t => {
     TestWorker.instances = [];
     const original = globalThis.Worker;
@@ -151,6 +213,7 @@ test("the app can submit during warm-up and receive correlated answers", async t
     worker.send({ type: "ready" });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(worker.messages.slice(1).map(m => m.prompt), ["early question", "another question"]);
+    assert.ok(worker.messages.slice(1).every(m => m.reportProgress === true));
     assert.deepEqual(progress, [{ loaded: 10, total: 20 }]);
     const firstEvent = { phase: "prefill", completed: 250, total: 300 };
     const secondEvent = { phase: "decode", completed: 17 };
@@ -163,6 +226,27 @@ test("the app can submit during warm-up and receive correlated answers", async t
     assert.deepEqual(firstProgress, [firstEvent]);
     assert.deepEqual(secondProgress, [secondEvent]);
     generator.dispose();
+});
+
+test("an invalid terminal answer rejects its request and the next answer still resolves", async t => {
+    TestWorker.instances = [];
+    const original = globalThis.Worker;
+    globalThis.Worker = TestWorker;
+    t.after(() => { if (original) globalThis.Worker = original; else delete globalThis.Worker; });
+    const generator = createGenerator();
+    t.after(() => generator.dispose());
+    const worker = TestWorker.instances[0];
+    worker.send({ type: "ready" });
+    async function answerWith(answer) {
+        const result = generator.generate("question");
+        await new Promise(resolve => setImmediate(resolve));
+        worker.send({ type: "answer", id: worker.messages.at(-1).id, answer });
+        return result;
+    }
+    await assert.rejects(answerWith(undefined), /invalid answer/i);
+    await assert.rejects(answerWith(" \n\t"), /invalid answer/i);
+    assert.equal(await answerWith("a real answer"), "a real answer");
+    assert.equal(TestWorker.instances.length, 1);
 });
 
 test("a crashed worker rejects pending requests and the next request opens a new worker", async t => {

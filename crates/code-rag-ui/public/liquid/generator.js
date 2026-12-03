@@ -17,7 +17,9 @@ export function createGenerator({ onProgress = () => {} } = {}) {
 }
 
 function openWorker(onProgress) {
-    const worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
+    const workerUrl = new URL("./worker.mjs", import.meta.url);
+    workerUrl.search = new URL(import.meta.url).search;
+    const worker = new Worker(workerUrl, { type: "module" });
     const pending = new Map();
     let requestId = 0;
     let stopped;
@@ -47,7 +49,9 @@ function openWorker(onProgress) {
         if (data.type !== "error" && data.type !== "answer") return;
         pending.delete(data.id);
         if (data.type === "error") request.reject(new Error(data.message));
-        else request.resolve(data.answer);
+        else if (typeof data.answer !== "string" || !data.answer.trim()) {
+            request.reject(new Error("Invalid answer from the local model worker."));
+        } else request.resolve(data.answer);
     };
     worker.postMessage({ type: "load" });
     return {
@@ -60,7 +64,7 @@ function openWorker(onProgress) {
             return new Promise((resolve, reject) => {
                 pending.set(id, { resolve, reject, onGenerationProgress });
                 try {
-                    worker.postMessage({ type: "generate", id, prompt });
+                    worker.postMessage({ type: "generate", id, prompt, reportProgress: typeof onGenerationProgress === "function" });
                 } catch (error) {
                     pending.delete(id);
                     reject(error);
