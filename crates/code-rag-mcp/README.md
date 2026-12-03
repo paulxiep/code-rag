@@ -1,127 +1,84 @@
 # code-rag-mcp
 
-An MCP server that exposes local semantic + graph retrieval over a single repository to Claude Code (and any other MCP client). Paired with a Claude Code Skill that routes the right questions to the right tool — Grep for exact strings, `code_rag_*` for "how does X work", "what calls X", architecture/onboarding queries, and topology insight ("what are the main subsystems", "any circular dependencies", "trace the call path from X to Y").
+A local stdio MCP server for searching a repository, reading source around a hit and exploring its indexed call and dependency graphs. Search classifies the question and combines semantic, lexical and graph retrieval according to intent. The nine tools supply evidence for your MCP client to use in its answer. They work without a generation model or an API key. The embedder and reranker need model files on the machine.
 
-Built on the [code-rag](../..) pipeline: intent classification, hybrid BM25 + BGE-small semantic search, cross-encoder reranking (ms-marco-MiniLM-L-6-v2), a persisted call graph with 3-tier symbol resolution, and an emergent-community topology (deterministic Louvain over calls + imports + type relations).
+## Install for Claude Code
 
-## What you get
-
-Nine MCP tools, all prefixed `code_rag_`:
-
-| Tool | Purpose |
-|---|---|
-| `code_rag_search(query, intent?)` | Intent-routed semantic retrieval |
-| `code_rag_graph(identifier, direction?)` | Callers / callees of a function |
-| `code_rag_overview(topic?)` | Forces Overview intent for architecture questions |
-| `code_rag_neighbors(chunk_id, window?)` | Expand a prior hit's source window |
-| `code_rag_reindex(mode?)` | Re-ingest the repo (incremental by default) |
-| `code_rag_communities(project?)` | Emergent modules + drift vs the folder layout |
-| `code_rag_central_nodes(project?, limit?)` | Most-connected definitions — "read these first" |
-| `code_rag_cycles(project?)` | Circular dependencies in the import graph |
-| `code_rag_path(from, to)` | Shortest call chain between two functions, with a Mermaid flowchart |
-
-Plus a bundled Claude Code [skill](skills/code-rag.md) that tells Claude when to reach for each.
-
-### Architecture insight
-
-The four topology tools answer structural questions vector search can't: `code_rag_communities` shows the *emergent* modules your code actually forms (detected from the dependency structure, deliberately blind to the folder tree) and where they diverge from your directory layout; `code_rag_central_nodes` ranks the definitions to read first; `code_rag_cycles` finds circular imports; `code_rag_path` traces call chains and returns a Mermaid diagram Claude can drop straight into its answer.
-
-Ingest also writes standalone artifacts you can open yourself: a per-project architecture report at `.code-rag-mcp/reports/architecture_<project>.md` (central nodes, cross-module bridges, surprising connections, dependency cycles, emergent-vs-folder drift) and a `topology_<project>.graphml` under `.code-rag-mcp/viz/` that loads in Gephi or yEd for offline graph exploration. Both are deterministic — identical bytes for an unchanged codebase.
-
-## Prerequisites
-
-- Rust toolchain (edition 2024) — needed to build from source; skip if you download a release binary.
-- Claude Code CLI — https://claude.com/claude-code
-
-That's it. The pipeline runs fully local: no API keys, no cloud dependencies.
-
-## Install — three steps, no terminal commands once the exe is on disk
-
-1. **Download** the zip for your platform from the [GitHub Release page](../../releases). Extract somewhere persistent (e.g. `C:\tools\code-rag-mcp\` or `~/.local/share/code-rag-mcp/`). The archive contains a single `code-rag-mcp` binary plus a `code-rag-mcp.config.yaml` template.
-2. **Edit** `code-rag-mcp.config.yaml` (lives next to the exe) in any text editor:
+1. Download the ZIP and matching `.sha256` for Windows x64, Linux x64 or Apple Silicon macOS. Extract the ZIP into a directory where the binary can stay. [GitHub Releases](https://github.com/paulxiep/code-rag/releases)
+2. Edit `code-rag-mcp.config.yaml` beside the binary. Set `target_path` to the absolute path of an existing repository. For a parent folder containing several projects, point it at the parent and set `workspace: true`.
 
    ```yaml
-   target_path: C:/Users/me/projects/my-repo   # or "." if you're running the exe from inside the repo
-   workspace: false                            # set true if target_path is a parent of many sub-projects
+   target_path: C:/Projects/my-repo
+   workspace: false
    ```
 
-3. **Run** the exe (double-click works). It writes `.claude/skills/code-rag.md`, `.mcp.json`, and a `.gitignore` entry into your target dir, then exits.
+3. Run the binary with no arguments. If the YAML file is missing, the first run writes a template beside the binary and exits. Edit it and run the binary again. A relative `target_path` uses the working directory where the process starts.
+4. For Claude Code skill discovery, copy the installed `.claude/skills/code-rag.md` into `.claude/skills/code-rag/SKILL.md` inside the target repository, creating the `code-rag` directory first. Refresh that copy after installing an updated binary. Claude Code can then select the skill for repository questions, or you can invoke `/code-rag`. [Claude Code skill locations](https://code.claude.com/docs/en/skills#choose-where-skills-load)
+5. Open Claude Code in the target directory. Check `/mcp` for the `code-rag` server and approve the project configuration if prompted. For a new, empty index, ask Claude to run `code_rag_reindex` with `{"mode":"full"}`. When it completes, ask a question such as “Where is the configuration loaded? Read the implementation before explaining it.” [Claude Code project-scoped MCP servers](https://code.claude.com/docs/en/mcp#project-scope)
 
-That's installation. To use it: open Claude Code in the target dir. The first conceptual question triggers the agent to call `code_rag_reindex mode=full` for the initial ingest automatically — no terminal commands needed.
+Setup merges the `code-rag` server entry into `.mcp.json` with the **absolute path** to the executable and adds `.code-rag-mcp/` to `.gitignore`. Run setup again if you move the executable. To use a different MCP client, register that executable as a stdio server with the arguments below. Set its working directory to the target repository or supply absolute paths.
 
-> **Note on PATH.** Claude Code spawns `code-rag-mcp` via the generated `.mcp.json`, which uses the bare command name. Either put `code-rag-mcp` on your PATH (drag it into `~/.local/bin/`, or add the install dir to your Windows PATH), or hand-edit the generated `.mcp.json` to use the absolute path.
+### Build from source
 
-### From source (alternative, if you prefer building)
+Install the workspace's pinned Rust toolchain and the Protocol Buffers compiler (`protoc`). From a source checkout, build the MCP crate. Move the resulting `target/release/code-rag-mcp` (`.exe` on Windows) to its installation directory before running setup. [Rust toolchain pin](../../rust-toolchain.toml) · [Release build](../../.github/workflows/release.yml)
 
-```bash
-git clone https://github.com/paulxiep/code-rag
-cd code-rag
+```sh
 cargo build --release -p code-rag-mcp
-# Binary lands in target/release/code-rag-mcp; place it where you want it.
 ```
 
-`cargo install code-rag-mcp` will work once the crate is published.
+## Tool reference
 
-## After editing code
+Use the exact MCP names below and pass a JSON object with the named arguments. A trailing `?` in this table marks an optional argument. For example, call `code_rag_graph` with `{"identifier":"retrieve","direction":"callers"}`. Clients can display a server-qualified name such as `mcp__code-rag__code_rag_graph`. [Server tool definitions](src/main.rs) · [Bundled Claude Code skill](skills/code-rag.md)
 
-The index is a snapshot. When you've made meaningful edits and want retrieval to see them:
+| MCP tool | Arguments | What you get |
+|---|---|---|
+| `code_rag_search` | `query`, `intent?` | Ranked hit metadata and the chosen intent. Supply a nonempty query. The optional intent is `implementation`, `overview`, `relationship` or `comparison`. |
+| `code_rag_overview` | `topic?` | Ranked hits using overview routing. Omit the topic for a general architecture search. |
+| `code_rag_neighbors` | `chunk_id`, `window?` | Numbered source lines read from the checkout around a **code** chunk's indexed start line. Window defaults to 20 and is capped at 500. The default includes up to 10 lines on either side of the anchor. |
+| `code_rag_graph` | `identifier`, `direction?` | Direct `callers`, `callees` or `both` (default). Each endpoint includes `chunk_id`, `identifier`, `file` and `resolution_tier`. |
+| `code_rag_path` | `from`, `to` | Shortest indexed call chain and Mermaid diagram. Check `direction` because the server tries the reverse direction if it finds no forward path. If the endpoints resolve but neither direction connects, `found` is `false`. |
+| `code_rag_communities` | `project?` | Detected dependency communities and `drift` against the directory layout. |
+| `code_rag_central_nodes` | `project?`, `limit?` | Definitions ranked by weighted degree with their code IDs. Default 10 per project, clamped to 1–50. |
+| `code_rag_cycles` | `project?` | File-level import and re-export cycles. Enumeration reports up to 50 cycles, each at most 12 files long. |
+| `code_rag_reindex` | `mode?` | Ingest status, elapsed time, paths and log tails. `incremental` (default) indexes new and changed content. `full` clears and rebuilds project chunks. |
 
-```
-Ask Claude Code: "run code_rag_reindex"
-```
+**Reading a search result.** Search and overview return JSON text with `intent` and `hits`. Each hit has `type`, `chunk_id`, `path`, `label`, `project`, `relevance` and `line`. Open the matching file in the returned project for its contents, or use `code_rag_neighbors` for a code hit. Folder and community paths point to places to explore. A file hit can lead to the declaration you need even when the ranked hits omit that declaration.
 
-By default this runs an **incremental** ingest — only files whose `content_hash` changed are re-embedded (typically single-digit seconds for a small edit). To wipe and rebuild the project's chunks from scratch (tens of seconds; recovery path when the index looks corrupted), pass `mode: "full"`. For one-off lookups in a single just-edited file, prefer `Grep` / `Read` — they're faster and free.
+**Graph scope.** Both `code_rag_graph` and `code_rag_path` resolve exact identifiers among endpoints in the combined indexed call graph. Unknown or ambiguous names return an error. A tier 1 edge matched within the same file, tier 2 matched an import and tier 3 matched a name unique within the caller's project. Read the returned file to verify a call site. [Edge resolution](../code-rag-ingest/src/edge_resolution.rs)
 
-## CLI flags
+The three tools accepting `project` use exact indexed project names and default to all projects. One selected project returns its object directly. Other project counts return an array under `projects`. An empty cycle response currently includes the word “acyclic.” It means the search found no cycle of up to 12 files in the indexed imports and re-exports. Longer cycles can still exist. [Topology responses](src/topology_tools.rs) · [Cycle bounds](../code-raptor/src/cycles.rs)
 
-The exe has three modes — bare run for setup, the Claude-Code-spawn case for serve, and the internal `ingest` subcommand `code_rag_reindex` calls. The flags below are for the serve case.
+## Running the server and refreshing the index
 
-```
-code-rag-mcp [OPTIONS]
+The client starts the server **with arguments**, for example:
 
-  --db-path <PATH>     Path to the LanceDB index (default: ./.code-rag-mcp/index.lance)
-  --repo-path <PATH>   Repo directory for code_rag_neighbors and reindex (default: .)
-  --workspace          Multi-project mode: code_rag_reindex omits --single-repo so each
-                       sibling subdirectory becomes its own project. Default is single-repo.
-  --model <NAME>       LLM model name (unused — MCP never calls the LLM)
-  --no-rerank          Disable the cross-encoder reranker
-```
-
-The setup-mode YAML config has a `workspace: bool` field that flows into the generated `.mcp.json` as `--workspace`, so you don't normally hand-set this flag.
-
-## Offline / bundled reranker model
-
-The reranker auto-downloads `cross-encoder/ms-marco-MiniLM-L-6-v2` from HuggingFace on first run and caches it (default HF cache: `~/.cache/huggingface/hub/`). To avoid network access entirely, pre-download the model files and point the MCP at them:
-
-```bash
-# Files you need in $MODEL_DIR:
-#   model.onnx          (or onnx/model.onnx)
-#   tokenizer.json
-#   config.json
-#   special_tokens_map.json
-#   tokenizer_config.json  (optional)
-
-export CODE_RAG_RERANKER_DIR=/path/to/ms-marco-MiniLM-L-6-v2
+```sh
+code-rag-mcp --repo-path . --db-path ./.code-rag-mcp/index.lance
 ```
 
-Or disable the reranker entirely with `--no-rerank` (recall drops ~5 points but startup is instant).
+| Server option | Effect |
+|---|---|
+| `--repo-path <PATH>` | Source checkout used by neighbors and reindex. Defaults to `.`. |
+| `--db-path <PATH>` | LanceDB directory. Defaults to `./.code-rag-mcp/index.lance`. |
+| `--workspace` | Reindex each top-level project under the source root. Default setup treats the target as one repository. |
+| `--no-rerank` | Skip the cross-encoder at startup. Search still needs the embedder. |
 
-## Supported languages
+The hidden `--model <NAME>` option is accepted for compatibility and has no effect on MCP queries. For a direct ingest from the target repository, use the installed binary's `ingest` subcommand:
 
-The ingestion pipeline uses tree-sitter parsers for Rust, Python, TypeScript (incl. TSX/JS), and Go. Other languages are silently skipped. READMEs and folder-level summaries are language-agnostic.
+```sh
+code-rag-mcp ingest . --db-path ./.code-rag-mcp/index.lance --single-repo
+```
 
-## Troubleshooting
+The command examples assume the executable is on your shell's `PATH`. You can also invoke it by its path. For an umbrella directory, omit `--single-repo`. Use `--project-name <NAME>` to assign one explicit project name and `--full` to rebuild. The index reflects the last completed ingest. After edits, use `code_rag_reindex` with `{}` to refresh it, or read a recently changed file directly. A search with zero hits alone does not establish that the index is empty.
 
-**"AppState init failed: ... code_chunks table not found"** — the index doesn't exist yet. Ask Claude Code to run `code_rag_reindex mode=full` (or run the exe's internal subcommand yourself: `code-rag-mcp ingest . --db-path ./.code-rag-mcp/index.lance --single-repo --full`).
+Ingest parses Rust, Python, Go, TypeScript/TSX and JavaScript/JSX. With the default database path, topology generation also writes `.code-rag-mcp/reports/architecture_<project>.md` and `.code-rag-mcp/viz/{graph_viz_<project>.json,topology_<project>.graphml}`. [Language registry](../code-rag-ingest/src/ingestion/languages/mod.rs) · [Topology output paths](../code-raptor/src/lib.rs)
 
-**Reranker download hangs on first run** — large network fetch (~90 MB). Disable with `--no-rerank` or set `CODE_RAG_RERANKER_DIR`.
+## Startup and troubleshooting
 
-**`code_rag_reindex` fails: "failed to spawn ..."** — the running MCP server can't find its own binary path. This usually only happens in unusual sandboxes (e.g. a container that's deleted the on-disk exe). Restart Claude Code so it spawns a fresh server.
-
-**`code_rag_neighbors` error: "chunk_id not found"** — neighbors currently supports code chunks only; README/folder/module-doc chunks aren't resolvable by chunk_id yet. Read the file directly.
-
-**Stale results after editing code** — the index is a snapshot. Call `code_rag_reindex` or prefer Grep/Read for just-edited files.
+- **Model download or startup failure.** Server startup initializes BGE-small-en-v1.5 (384-dimensional embeddings) and, by default, `cross-encoder/ms-marco-MiniLM-L-6-v2`. An uncached first start needs network access to obtain weights. For offline use, prepopulate the embedding model cache. For reranking, either cache its weights, pass `--no-rerank`, or set `CODE_RAG_RERANKER_DIR` in the server's environment. That directory accepts `model.onnx` or `onnx/model.onnx`, plus `tokenizer.json`, `config.json`, `special_tokens_map.json` and an optional `tokenizer_config.json`. [Embedder](../code-rag-store/src/embedder.rs) · [Reranker loader](../code-rag-store/src/reranker.rs)
+- **Missing index or tables.** Use `code_rag_reindex` when the server is connected. If startup itself fails, inspect the client's server log, check that the configured index path is writable and run the direct ingest command above to initialize that path.
+- **A source lookup fails.** `code_rag_neighbors` takes code IDs only. For a file or document hit, open its path under the indicated project. After files move, reindex to refresh the stored locations.
 
 ## License
 
-Apache-2.0 (same as the parent workspace).
+[Apache-2.0](../../LICENSE).

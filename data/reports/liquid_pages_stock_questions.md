@@ -1,8 +1,25 @@
 # Liquid LFM3-1.7B on the GitHub Pages portfolio
 
+## Follow-up with file grounding and the revised decoder
+
+On December 3, 2026, the standalone release build was tested against the public Pages index. In a separate file-only test, retrieval returned `7_wonders/effects.py` and zero code chunks. The app opened the file at its indexed commit and showed Liquid lines 5–35. The answer explained that `Effect.from_dict` constructs a subclass and linked to the declaration on line 6. With the full index, the paired question cited both `effects.py` and `elements.py` and reported that the excerpts showed no `Element` declaration. [Indexed source](https://github.com/paulxiep/portfolio/blob/f4f2ca53d253dfb74c42d7b4c8f2119cd45182b2/7_wonders/effects.py#L5-L35)
+
+All eight stock questions finished and included inline source links. One answer still confused stored body text with its embedding. The earlier grades below apply to their original prompts and decoder.
+
+The Cartodex `Dataset` graph question was also replayed with the same captured question and evidence on one warmed Intel Xe-LPG WebGPU session. The revised RAG decoder puts the instructions in the system message, starts the assistant response with `Answer:`, blocks the opening reasoning token and caps output at 256 tokens. It finished naturally after 157. The earlier decoder omitted the reasoning block from the displayed answer only after it had generated it. [Decoder](../../crates/code-rag-ui/public/liquid/liquid-decoder.mjs)
+
+| Same-input replay | Prompt processing | Tokens generated | Model time including prompt processing |
+| --- | ---: | ---: | ---: |
+| Earlier decoder | 1.51 s | 1,401 (reasoning block closed at token 1,315) | 65.09 s |
+| Revised decoder | 1.48 s | 157 | 7.65 s |
+
+These times exclude retrieval and model startup. The earlier stock-question times below include retrieval.
+
+## Original portfolio trial
+
 Tested December 3, 2026. The Rust UI was built with `trunk build --release --features standalone --public-url /code-rag/`. The test served the packaged application locally at `/code-rag/` and loaded the 12-project index published by [Pages run 39](https://github.com/paulxiep/code-rag/actions/runs/31570219373). Its SHA-256 was `27b6c0d4cada171d864470865e72e3dc6b6eeda81cbcc26441dfd8e12979291c`, the same as in the [earlier browser trial](#earlier-browser-trial).
 
-The browser worker used Liquid’s `model_q4f16.onnx` at revision `57c125dfa29f2d39157e280b1d1f7480b8736d8d` with ONNX Runtime Web 1.31.1, 256-token prefill blocks, and deterministic decoding with thinking disabled. First-use assets total 1,430,364,218 bytes, including the tokenizer and runtime. The eight questions, prompts built by the application, BGE embedder and MS MARCO reranker use the existing retrieval pipeline. [Publisher’s ONNX model card](https://huggingface.co/LiquidAI/LFM3-1.7B-ONNX)
+The browser worker used Liquid’s `model_q4f16.onnx` at revision `57c125dfa29f2d39157e280b1d1f7480b8736d8d` with ONNX Runtime Web 1.31.1, 256-token prefill blocks, and deterministic decoding with the publisher’s non-thinking chat template. First-use assets total 1,430,364,218 bytes, including the tokenizer and runtime. The eight questions, prompts built by the application, BGE embedder and MS MARCO reranker use the existing retrieval pipeline. [Publisher’s ONNX model card](https://huggingface.co/LiquidAI/LFM3-1.7B-ONNX)
 
 ## Live browser answers
 

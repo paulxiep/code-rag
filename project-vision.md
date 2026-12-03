@@ -1,12 +1,12 @@
 # CodeRAG Chatbot: Project Ideation
 
 ## Vision
-A **generalizable code understanding system** split into two projects:
+A code understanding system with two jobs in one Rust workspace.
 
-| Project | Purpose | Focus |
+| Component | Purpose | Focus |
 |---------|---------|-------|
-| **code-raptor** | Build code knowledge graphs | Indexing, enrichment, topology |
-| **portfolio-rag-chat** | Query interface | Intent routing, search, chat |
+| **code-rag-ingest** and **code-raptor** | Build the searchable index and its topology | Parse declarations, embed chunks, extract relationships and identify communities |
+| **code-rag-chat**, **code-rag-ui** and **code-rag-mcp** | Answer questions and expose repository evidence | Server and browser chat, graph exploration and MCP tools |
 
 ## Use Cases
 - Works on any codebase (not just well-documented code)
@@ -17,6 +17,8 @@ A **generalizable code understanding system** split into two projects:
 ---
 
 ## Improvement Ideas
+
+These ideas record the original design. Incremental ingestion, docstring extraction, folder and file embeddings, intent routing, hybrid search and call-graph queries have shipped. Code Raptor uses Louvain communities over typed relationships and produces architecture reports and an interactive graph. Recursive embedding-based clustering, generated docstrings and inferred Python types remain research ideas. The [development plan](development_plan.md) tracks the milestones.
 
 ### 1. Hierarchical Embedding (folder → file → function)
 
@@ -112,7 +114,7 @@ A **generalizable code understanding system** split into two projects:
 - Generated docstrings improve semantic search even if imperfect
 - Enables better answers for undocumented functions
 
-**Critical missing piece:** Existing docstring extraction is broken (`docstring` field always None).
+V1.5 implemented extraction of existing docstrings. Track D proposes generating descriptions for undocumented declarations.
 
 **Implementation approach:**
 1. **Fix extraction first** - parse `///`, `//!` (Rust), `"""..."""` (Python)
@@ -163,7 +165,7 @@ A **generalizable code understanding system** split into two projects:
 ---
 
 ### 6. Intent Classification / Query Routing
-**Problem:** All queries use same retrieval strategy (5 code, 2 readme, etc.)
+**Original problem:** All questions shared the same retrieval limits. The current engine classifies intent and chooses retrieval arms and limits accordingly.
 
 **Solution:**
 - Classify query type before retrieval:
@@ -290,7 +292,7 @@ Phase 3: Integration
 ---
 
 ### 11. Incremental Ingestion
-**Problem:** Re-ingestion processes everything, no delta updates.
+**Original problem:** Re-ingestion processed the entire corpus. V1.3 introduced content-hash reconciliation and incremental updates.
 
 **Solution:**
 - Content-hash each chunk
@@ -302,15 +304,15 @@ Phase 3: Integration
 
 ---
 
-## Revised Priority Matrix
+## Original Priority Matrix
 
 | Priority | Improvement | Effort | Impact | Notes |
 |----------|-------------|--------|--------|-------|
-| **1** | Fix docstring extraction | Low | High | Currently broken |
+| **1** | Fix docstring extraction | Low | High | Shipped in V1.5 |
 | **2** | Inline call context | Low | Medium | Quick win for relationships |
 | **3** | Intent classification | Medium | **High** | Prerequisite for hierarchy |
 | **4** | Folder/File-level embeddings | Medium | **High** | Architecture understanding |
-| **5** | Auto-generate repo summaries | Medium | High | Critical for unfamiliar code |
+| **5** | Auto-generate repo summaries | Medium | High | A5 retired after evaluation of existing README and folder coverage |
 | **6** | Hybrid search | Medium | High | Precision improvement |
 | **7** | Docstring generation pipeline | Medium | High | For undocumented code |
 | **8** | Function signature + type generation | Medium | Medium | Type-aware search, Python type inference |
@@ -390,9 +392,9 @@ Phase 3: Integration
 
 ---
 
-## Project Architecture
+## Original Workspace Proposal
 
-The system is a **Cargo workspace** with three crates in one repository:
+The original three-crate proposal below used `portfolio-rag-chat` for the application and `code-raptor` for the ingester. The implemented workspace has separate ingestion, topology, storage, retrieval, answer-generation, UI and MCP crates. See the [current architecture and crate map](architecture.md).
 
 ```
 portfolio-rag-chat/

@@ -1,4 +1,29 @@
-# Caravan SDK Thesis & code-rag Readiness Evaluation
+# Caravan integration and original readiness assessment
+
+## Implemented backend architecture
+
+CodeRAG uses the `caravan-rpc` 0.1.1 SDK from crates.io. The chat entry creates and registers implementations before calling `run_or_serve`, which selects the HTTP application or a peer service according to the process environment. Shared `AppState` and native retrieval live in `code-rag-core`. The stdio MCP executable uses that core directly. [Workspace dependency](../Cargo.toml) · [Chat entry](../src/main.rs) · [Native state](../crates/code-rag-core/src/state.rs) · [MCP manifest](../crates/code-rag-mcp/Cargo.toml)
+
+The deployment descriptor declares `Embedder`, `Reranker`, `VectorReader`, `LlmClient` and `IntentClassifier`. Implementations use FastEmbed, MS MARCO MiniLM, LanceDB, native Liquid generation and the shared intent classifier respectively. `VectorWriter` is an in-process interface used for index writes. The ingestion CLI is `code-rag-ingest`, and `code-raptor` is the topology library. [Interface definitions](../crates/code-rag-store/src/seams.rs) · [Descriptor](../caravan.yaml)
+
+| Target | Placement in the descriptor |
+| --- | --- |
+| `dev-monolith` | Docker Compose chat container with in-process interfaces. |
+| `dev-split-light` | Separate embedder container. |
+| `dev-split-mixed` | Separate embedder and reranker containers. |
+| `dev-split-heavy` | Separate embedder, reranker and answer-generation containers. |
+| `staging-fargate` | Fargate chat service and separate embedder service. |
+| `prod-monolith` | Fargate chat service with all five interfaces in process. |
+| `prod-mixed` | Fargate chat and embedder services, with intent classification on Lambda. |
+
+These are configured placements. Actual running infrastructure depends on which target an operator deploys. The static Pages UI runs retrieval and generation in the browser. The server-backed UI uses the native retrieval service and runs its answer worker in the browser too. Headless `POST /chat` exercises the native `LlmClient` interface. [Architecture](../architecture.md) · [Deployment descriptor](../caravan.yaml)
+
+## Historical assessment before SDK adoption
+
+The original assessment below records the proposed boundaries and reasons for adopting Caravan. Its readiness rating, proposed refactors and descriptions of the pre-SDK implementation refer to that earlier checkout.
+
+<details>
+<summary>Original readiness evaluation</summary>
 
 An analysis of how structurally compatible code-rag's current architecture is with the (currently unimplemented) [Caravan](https://github.com/paulxiep/caravan) SDK pattern — i.e., if Caravan were implemented tomorrow, how much of code-rag would need to change to deploy across packaging/placement permutations through Caravan's SDK seams?
 
@@ -100,7 +125,7 @@ For each seam: today's coupling, the natural Caravan interface shape, and practi
 - **Practical viability:** Strong. Vector search is among the most cleanly composable resources in the system; managed-vector-DB options are mature.
 - **Readiness verdict: HIGH (with one teardown).** Stronger than I initially rated. The teardown is: inside `code-rag-store`, separate the vector-search resource from the call-graph-edges resource so each can be composition-swapped independently. Then add `VectorReader` / `VectorWriter` trait split. After that, LanceDB ↔ Pinecone is a yaml-line change in `composition:`.
 
-### 4.4 Ingestion / code-raptor ([crates/code-raptor/src/main.rs](../crates/code-raptor/src/main.rs))
+### 4.4 Ingestion / code-raptor (`crates/code-raptor/src/main.rs` (historical path))
 
 - **Today's coupling:** Already a separate binary. Subcommands `ingest`, `status`, `export`. Uses tree-sitter parsers + Embedder + VectorStore (write path). Runs on demand, not as a service.
 - **Caravan-fit shape:** **Most natural fit of all four — but for a different reason.** code-raptor isn't a *seam* in the Caravan sense (interface boundary between components); it's an **entry kind** in the Caravan yaml sense — a `batch` or `cron` entry root. It would deploy as `placement: batch` (cloud batch job) or stay local. Its *internal* SDK use would be to call Embedder and VectorWriter through the dispatch table.
@@ -160,7 +185,7 @@ Distilled:
 - [crates/code-rag-store/src/embedder.rs](../crates/code-rag-store/src/embedder.rs) — seam 4.1
 - [crates/code-rag-store/src/reranker.rs](../crates/code-rag-store/src/reranker.rs) — seam 4.2
 - [crates/code-rag-store/src/vector_store.rs](../crates/code-rag-store/src/vector_store.rs) — seam 4.3 (the awkward one)
-- [crates/code-raptor/src/main.rs](../crates/code-raptor/src/main.rs) — seam 4.4 (entry, not interface)
+- `crates/code-raptor/src/main.rs` (historical path) — seam 4.4 (entry, not interface)
 - [crates/code-rag-mcp/Cargo.toml](../crates/code-rag-mcp/Cargo.toml) — the chat-dep weak spot
 
 **code-rag — frontend (out of Caravan scope, listed for completeness):**
@@ -172,3 +197,5 @@ Distilled:
 - `docs/poc_yaml_spec.md` — yaml schema, entries vs seams
 - `docs/poc_groups_to_code.md` — 10 resource groups, local↔cloud swaps
 - `cmd/caravan/main.go` — stub CLI, current state proof
+
+</details>

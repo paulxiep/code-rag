@@ -5,7 +5,7 @@
 # entries (deploy units), seams (synchronous abstraction boundaries
 # inside the codebase), and per-target dispatch overrides.
 #
-# Status: M5. All four #[wagon] seams declared:
+# Five deployable #[wagon] seams:
 #   * Embedder      — full HTTP codegen since M2.
 #   * Reranker      — full HTTP codegen since M5 (RerankResult wire shim
 #                     in code-rag-store landed at M5 Session 1).
@@ -14,6 +14,7 @@
 #                     so synthetic peer services can build against it).
 #   * VectorReader  — full HTTP codegen since M2 (async-trait support);
 #                     companion VectorWriter (M5 split) stays inproc-only.
+#   * IntentClassifier — local in Compose, Lambda in prod-mixed.
 # Per-seam mode flips are now independent: the dev-split-mixed and
 # dev-split-heavy targets exercise multiple simultaneous container-mode
 # seams.
@@ -33,15 +34,14 @@ entries:
   code-rag-chat:
     path: .
     dockerfile: dockerfile/Dockerfile
-    # Multi-stage Dockerfile has two targets (chat, raptor); Caravan
+    # The deployable Dockerfile targets are chat and ingest. Caravan
     # reuses the chat image for the peer service when a Rust seam
     # flips to `container` mode (via `caravan_rpc::run_or_serve`
     # detouring based on CARAVAN_RPC_ROLE).
     runtime_target: chat
 
 # Seam declarations match the #[wagon] traits in
-# crates/code-rag-store/src/seams.rs. All four are full HTTP codegen
-# since M5; per-seam dispatch mode is decided independently per target
+# crates/code-rag-store/src/seams.rs. Dispatch is set independently per target
 # (see the targets block below). Peers reuse the chat image via
 # `caravan_rpc::run_or_serve` + CARAVAN_RPC_ROLE=peer-<Interface>.
 seams:
@@ -78,23 +78,19 @@ seams:
     # pure cosine math over pre-computed prototype embeddings — no
     # embedder forward-pass per call. Startup builds those prototypes
     # via the Embedder (FastEmbed), so the chat image's existing
-    # FastEmbed payload covers the Lambda peer too; no separate
-    # image_target opt-in needed for sub-2s cold-start.
+    # FastEmbed payload also serves the Lambda peer.
     impl: code_rag_core::LocalIntentClassifier
     service_name: intent-classifier
 
-# Targets. The thesis claim — yaml-line changes flip per-seam dispatch
-# without source-code edits — is provable across the four targets here:
+# The four local Compose targets exercise per-seam dispatch. The three
+# cloud targets below configure Fargate and Lambda placement.
 #
 # * dev-monolith       — all seams inproc. Baseline.
 # * dev-split-light    — Embedder container, rest inproc. (M2 demo.)
 # * dev-split-mixed    — Embedder + Reranker container, rest inproc.
 #                        Proves two simultaneous seam flips.
 # * dev-split-heavy    — Embedder + Reranker + LlmClient container,
-#                        VectorReader inproc. Three flips; only
-#                        VectorReader stays local (it owns LanceDB
-#                        files, embedded storage doesn't flip cleanly
-#                        at Phase 1).
+#                        VectorReader and IntentClassifier stay inproc.
 #
 # Acceptance: `curl POST /chat` returns byte-identical chunk_ids
 # across all four targets. Source diff is empty between any pair.
@@ -115,7 +111,7 @@ targets:
     seams:
       Embedder: container
       Reranker: container
-      # VectorReader + LlmClient default to inproc
+      # VectorReader, LlmClient and IntentClassifier default to inproc.
 
   dev-split-heavy:
     runtime: docker-compose

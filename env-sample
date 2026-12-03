@@ -5,6 +5,10 @@ DB_PATH=./data/portfolio.lance
 HOST=127.0.0.1
 PORT=3000
 
+# Optional native chat settings. The browser downloads and caches its own models.
+# ENABLE_RERANKER=true
+# LOCAL_MODEL_CACHE_DIR=/path/to/native-answer-model-cache
+
 # Logging level
 RUST_LOG=code_rag_chat=debug
 

@@ -1,6 +1,6 @@
 # code-rag — Pre-Change State
 
-Snapshot of code-rag immediately before any Caravan-conversion changes begin on the `caravan-conversion` branch. Reference point for verifying that conversion work doesn't regress any of the five pre-existing deployment surfaces.
+Historical snapshot of code-rag immediately before the Caravan conversion. The five deployment surfaces, crate names, Gemini credentials and commands below describe baseline commit `d5d24fa`. For a current installation, start with the [README](../README.md) and [release guide](release.md).
 
 ## Repo and branch
 
@@ -11,7 +11,7 @@ Snapshot of code-rag immediately before any Caravan-conversion changes begin on 
 
 ## What this doc is
 
-The "what existed before" reference for Caravan conversion. If a verification command below fails after a conversion-related commit, that conversion regressed something. The doc gets updated only when an invariant is intentionally retired (and that decision must be noted in `development_plan.md` first).
+This was the acceptance baseline for the conversion. Subsequent releases moved ingestion to `code-rag-ingest`, added topology and replaced the default Gemini answer path with local Liquid generation. The [development log](../development_log.md) records those changes.
 
 ## Code structure
 
@@ -56,7 +56,7 @@ code-rag/
 
 ## Existing deployment surfaces
 
-Each surface is a distinct way the codebase runs today. Caravan conversion must preserve all five.
+These were the five deployment surfaces at the baseline commit.
 
 ### 1. Docker compose, chat target
 
