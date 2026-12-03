@@ -73,10 +73,9 @@ struct Cli {
     #[arg(long, default_value = ".", global = true)]
     repo_path: String,
 
-    /// LLM model name — AppState requires one even though MCP never calls the
-    /// LLM. Value is unused at tool-call time; any string is fine.
-    #[arg(long, default_value = "gemini-3.1-flash-lite", global = true)]
-    model: String,
+    /// Retained for existing MCP launch commands. MCP only retrieves sources.
+    #[arg(long, hide = true, global = true)]
+    model: Option<String>,
 
     /// Disable the cross-encoder reranker. Useful when running on machines
     /// without the ONNX model cached and offline.
@@ -997,20 +996,7 @@ async fn main() -> Result<()> {
 
     tracing::info!(db_path = %cli.db_path, "starting code-rag MCP server");
 
-    // AppState::from_config wires up an LlmClient whose constructor panics if
-    // GEMINI_API_KEY is unset. The MCP surface never calls the LLM (Claude
-    // Code is the LLM — we're only the retriever), so inject a placeholder if
-    // the user hasn't set one. External users shouldn't need an API key to
-    // run retrieval. SAFETY: set_var is safe here because it runs before any
-    // other thread is spawned by tokio::main's runtime.
-    if std::env::var_os("GEMINI_API_KEY").is_none() {
-        // SAFETY: single-threaded at this point; no other reader of the env.
-        unsafe {
-            std::env::set_var("GEMINI_API_KEY", "unused-mcp-does-not-call-llm");
-        }
-    }
-
-    let state = AppState::from_config(&cli.db_path, &cli.model, !cli.no_rerank)
+    let state = AppState::local(&cli.db_path, !cli.no_rerank)
         .await
         .map_err(|e| anyhow::anyhow!("AppState init failed: {e}"))?;
 

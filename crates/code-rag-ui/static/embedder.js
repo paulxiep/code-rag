@@ -1,17 +1,23 @@
 // Query embedding via transformers.js (BGE-small-en-v1.5, 384-dim)
 // Lazy-loads the model on first use; cached in IndexedDB after first download.
 
-let extractor = null;
+let pipelinePromise;
 
-async function loadPipeline() {
-    if (extractor) return extractor;
+async function createPipeline() {
     const { pipeline } = await import(
         "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1"
     );
-    extractor = await pipeline("feature-extraction", "Xenova/bge-small-en-v1.5", {
+    return pipeline("feature-extraction", "Xenova/bge-small-en-v1.5", {
         dtype: "fp32",
     });
-    return extractor;
+}
+
+function loadPipeline() {
+    pipelinePromise ??= createPipeline().catch(error => {
+        pipelinePromise = undefined;
+        throw error;
+    });
+    return pipelinePromise;
 }
 
 window.__codeRagEmbedQuery = async function (text) {

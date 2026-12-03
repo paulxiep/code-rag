@@ -1,4 +1,5 @@
 /target
+/native-generation/node_modules/
 /data/*
 
 # Historical per-milestone design docs (tracks A/B/C, shipped 2026-04..05);
@@ -8,6 +9,7 @@
 /C[1-5].md
 !/data/reports/
 /data/reports/*.json
+!/data/reports/liquid_pages_answers.json
 # Architecture reports are regenerated on every ingest/topology run
 /data/reports/architecture_*.md
 /cache

@@ -52,7 +52,7 @@
 
 @font-face {
 	font-family: "Atkinson";
-	src: url("/fonts/atkinson-regular.woff") format("woff");
+	src: url("fonts/atkinson-regular.woff") format("woff");
 	font-weight: 400;
 	font-style: normal;
 	font-display: swap;
@@ -60,7 +60,7 @@
 
 @font-face {
 	font-family: "Atkinson";
-	src: url("/fonts/atkinson-bold.woff") format("woff");
+	src: url("fonts/atkinson-bold.woff") format("woff");
 	font-weight: 700;
 	font-style: normal;
 	font-display: swap;
@@ -196,6 +196,18 @@ pre > code {
 .message.assistant .message-bubble {
 	background: rgb(var(--gray-light));
 	color: rgb(var(--gray-dark));
+	overflow-x: auto;
+}
+
+.message-bubble table {
+	border-collapse: collapse;
+}
+
+.message-bubble th, .message-bubble td {
+	text-align: start;
+	vertical-align: top;
+	padding: 0.25em 0.5em;
+	border-bottom: 1px solid rgba(var(--gray), 0.35);
 }
 
 .message.assistant .message-bubble p {

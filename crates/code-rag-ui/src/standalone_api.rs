@@ -11,11 +11,9 @@ use code_rag_engine::intent::{
 };
 use code_rag_engine::retriever::{self, RerankText, RetrievalResult, ScoredChunk, sigmoid};
 
-use crate::api::{ChatResponse, SourceInfo};
-use crate::auth::AuthMethod;
+use crate::api::{PreparedChat, SourceInfo};
 use crate::data::ChunkIndex;
 use crate::embedder::embed_query;
-use crate::gemini;
 use crate::reranker;
 use crate::search;
 
@@ -37,61 +35,53 @@ pub fn build_classifier(index: &ChunkIndex) -> IntentClassifier {
     IntentClassifier::from_prototypes(prototypes)
 }
 
-/// Run RAG retrieval only (no LLM) — works without auth.
-pub async fn send_chat_rag_only(
-    query: &str,
-    anchor_chunk_id: Option<&str>,
+/// Retrieve the evidence and assemble the prompt for the answer generator.
+pub async fn prepare_chat(
+    request: &crate::ChatInput,
     query_embedding: &[f32],
     index: &ChunkIndex,
     classifier: &IntentClassifier,
-) -> Result<ChatResponse, String> {
-    let (mut result, classification) =
-        run_retrieval(query, query_embedding, index, classifier).await;
-    if let Some(id) = anchor_chunk_id {
-        anchor_chunk(&mut result, index, id);
-    }
-    let sources = build_source_list(&result);
-    let intent_str = format_intent(classification.intent);
-
-    let answer = format!(
-        "<p>Found <strong>{}</strong> relevant sources. \
-         Sign in with Google or provide an API key to get an AI-generated answer.</p>",
-        sources.len()
-    );
-
-    Ok(ChatResponse {
-        answer,
-        sources,
-        intent: intent_str,
-    })
+) -> Result<PreparedChat, String> {
+    let result = run_retrieval(&request.query, query_embedding, index, classifier).await;
+    Ok(prepare_answer(request, result, index))
 }
 
-/// Run the full RAG pipeline in-browser and return a ChatResponse.
+fn prepare_answer(
+    request: &crate::ChatInput,
+    mut result: RetrievalResult,
+    index: &ChunkIndex,
+) -> PreparedChat {
+    if let Some(anchor) = &request.anchor {
+        anchor_chunk(&mut result, index, anchor);
+    }
+    let ctx = context::build_context(&result);
+    let prompt = context::build_prompt(&request.query, &ctx);
+
+    let sources = build_source_list(&result);
+    let intent_str = format_intent(result.intent);
+
+    PreparedChat {
+        prompt,
+        sources,
+        intent: intent_str,
+    }
+}
+
+/// Optional browser adapter for callers supplying their own Gemini credentials.
+#[cfg(feature = "legacy-gemini")]
 pub async fn send_chat_standalone(
-    query: &str,
-    anchor_chunk_id: Option<&str>,
+    request: &crate::ChatInput,
     query_embedding: &[f32],
     index: &ChunkIndex,
     classifier: &IntentClassifier,
-    auth: &AuthMethod,
-) -> Result<ChatResponse, String> {
-    let (mut result, classification) =
-        run_retrieval(query, query_embedding, index, classifier).await;
-    if let Some(id) = anchor_chunk_id {
-        anchor_chunk(&mut result, index, id);
-    }
-
-    let ctx = context::build_context(&result);
-    let prompt = context::build_prompt(query, &ctx);
-    let answer = gemini::generate(&prompt, auth).await?;
-
-    let sources = build_source_list(&result);
-    let intent_str = format_intent(classification.intent);
-
-    Ok(ChatResponse {
+    auth: &crate::auth::AuthMethod,
+) -> Result<crate::api::ChatResponse, String> {
+    let prepared = prepare_chat(request, query_embedding, index, classifier).await?;
+    let answer = crate::gemini::generate(&prepared.prompt, auth).await?;
+    Ok(crate::api::ChatResponse {
         answer,
-        sources,
-        intent: intent_str,
+        sources: prepared.sources,
+        intent: prepared.intent,
     })
 }
 
@@ -106,22 +96,41 @@ const ANCHOR_RELEVANCE: f32 = 0.9;
 /// carries the exact `chunk_id`, so no identifier resolution is involved —
 /// generic names (`Player` in two projects) defeat resolution-based
 /// augmentation, but the clicked definition is ground truth by construction.
-fn anchor_chunk(result: &mut RetrievalResult, index: &ChunkIndex, chunk_id: &str) {
-    let Some(&i) = index.chunk_id_index.get(chunk_id) else {
-        return; // stale artifact vs newer index — degrade to plain retrieval
-    };
-    let chunk = index.code_chunks[i].chunk.clone();
-    // Dedupe: if retrieval already found it, promote rather than duplicate.
-    result
+fn anchor_chunk(result: &mut RetrievalResult, index: &ChunkIndex, anchor: &crate::GraphAnchor) {
+    // Only a graph click scans the index. Match the project too: separately
+    // ingested repos can contain identical chunk IDs at the same relative path.
+    let matches = |project: &str, id: &str| project == anchor.project && id == anchor.chunk_id;
+    if let Some(entry) = index
         .code_chunks
-        .retain(|sc| sc.chunk.chunk_id != chunk_id);
-    result.code_chunks.insert(
-        0,
-        ScoredChunk {
-            chunk,
-            score: ANCHOR_RELEVANCE,
-        },
-    );
+        .iter()
+        .find(|e| matches(&e.chunk.project_name, &e.chunk.chunk_id))
+    {
+        result
+            .code_chunks
+            .retain(|sc| !matches(&sc.chunk.project_name, &sc.chunk.chunk_id));
+        result.code_chunks.insert(
+            0,
+            ScoredChunk {
+                chunk: entry.chunk.clone(),
+                score: ANCHOR_RELEVANCE,
+            },
+        );
+    } else if let Some(entry) = index
+        .file_chunks
+        .iter()
+        .find(|e| matches(&e.chunk.project_name, &e.chunk.chunk_id))
+    {
+        result
+            .file_chunks
+            .retain(|sc| !matches(&sc.chunk.project_name, &sc.chunk.chunk_id));
+        result.file_chunks.insert(
+            0,
+            ScoredChunk {
+                chunk: entry.chunk.clone(),
+                score: ANCHOR_RELEVANCE,
+            },
+        );
+    }
 }
 
 async fn run_retrieval(
@@ -129,7 +138,7 @@ async fn run_retrieval(
     query_embedding: &[f32],
     index: &ChunkIndex,
     classifier: &IntentClassifier,
-) -> (RetrievalResult, ClassificationResult) {
+) -> RetrievalResult {
     let routing = RoutingTable::default();
     // Keyword pre-filter for unambiguous comparison cues (hard override).
     let classification = if let Some(pre) = intent::pre_classify_comparison(query) {
@@ -477,7 +486,7 @@ async fn run_retrieval(
         );
     }
 
-    (result, classification)
+    result
 }
 
 /// C1: Graph augmentation for Relationship intent (WASM path).
@@ -693,4 +702,73 @@ fn basename(path: &str) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn graph_file_anchor_is_exact_and_cannot_change_the_next_typed_retrieval() {
+        // Both separately indexed projects contain the very same module.
+        let file = |project| {
+            json!({
+                "file_path": "src/lib.rs", "project_name": project, "language": "rust",
+                "exports": [], "imports": [], "purpose": null, "summary_text": "Shared module.",
+                "chunk_id": "same-file", "content_hash": "same", "embedding_model_version": "bge",
+                "embedding": []
+            })
+        };
+        let index: ChunkIndex = serde_json::from_value(json!({
+            "code_chunks": [], "readme_chunks": [], "crate_chunks": [], "module_doc_chunks": [],
+            "file_chunks": [file("other"), file("selected")], "intent_prototypes": {},
+            "projects": ["selected", "other"]
+        }))
+        .unwrap();
+        let retrieved = || RetrievalResult {
+            code_chunks: vec![],
+            readme_chunks: vec![],
+            crate_chunks: vec![],
+            module_doc_chunks: vec![],
+            folder_chunks: vec![],
+            cluster_chunks: vec![],
+            file_chunks: vec![ScoredChunk {
+                chunk: index.file_chunks[0].chunk.clone(),
+                score: 0.5,
+            }],
+            intent: QueryIntent::Overview,
+        };
+        let manual = || {
+            prepare_answer(
+                &crate::ChatInput::typed("What does the library do?"),
+                retrieved(),
+                &index,
+            )
+        };
+        let before = manual();
+        let click = crate::ChatInput {
+            query: "What is the role of `src/lib.rs` in the `selected` project?".into(),
+            anchor: Some(crate::GraphAnchor {
+                project: "selected".into(),
+                chunk_id: "same-file".into(),
+            }),
+        };
+        let clicked = prepare_answer(&click, retrieved(), &index);
+        let source = &clicked.sources[0];
+        assert_eq!(
+            (
+                source.project.as_str(),
+                source.path.as_str(),
+                source.chunk_type.as_str()
+            ),
+            ("selected", "src/lib.rs", "file")
+        );
+        let after = manual();
+        assert_eq!(before.prompt, after.prompt);
+        assert_eq!(after.sources.len(), 1);
+        assert_eq!(after.sources[0].project, "other");
+        assert_eq!(after.sources[0].path, "src/lib.rs");
+        assert!(!after.prompt.contains("selected"));
+    }
 }

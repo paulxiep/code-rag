@@ -345,7 +345,7 @@ pub trait VectorWriter: Send + Sync {
 
 // ---------- LlmClient ----------
 
-/// Stateless wrapper around an LLM provider (Gemini via rig-core today). The
+/// Stateless contract for an answer-generation provider. The
 /// chat target's `EngineError` `#[from]`-wraps [`LlmError`].
 #[wagon]
 #[async_trait]

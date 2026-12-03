@@ -405,9 +405,10 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// before activating an arm. The policy captures intent-specific empirical
 /// findings; the config flags capture the global feature toggle.
 ///
-/// `body_vec` is always true — it is the unconditional baseline arm.
-/// `folder_vec` (A2) gates the folder-summary arm — off for every intent
-/// until A3 evaluates the harness and opens it for the right intents.
+/// Body vectors and file summaries are allowed for all four intents. Folder
+/// summaries are allowed for Overview, Implementation and Comparison. Relationship
+/// omits them to keep coarse summaries from displacing individual callers.
+/// Signature vectors and cluster summaries are currently disabled for every intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArmPolicy {
     pub body_vec: bool,
@@ -425,10 +426,8 @@ pub struct ArmPolicy {
     /// a query's own target file hijacking function-level Relationship
     /// queries, flip Relationship to false — same mechanism as A3.
     pub file_vec: bool,
-    /// R3: emergent-cluster arm. Mirrors `folder_vec` — clusters are coarse
-    /// subsystem summaries, valuable for Overview/architecture, off for
-    /// Relationship (would displace function-level consumer-discovery answers,
-    /// same hijack mechanism A3 found for folders).
+    /// R3: emergent-cluster summaries. The recall sweep below keeps this arm
+    /// disabled for all four intents.
     pub cluster_vec: bool,
 }
 
@@ -495,8 +494,8 @@ pub fn arm_policy(intent: QueryIntent) -> ArmPolicy {
             // Overview note / development_log 2026-06-10.
             cluster_vec: false,
         },
-        // Comparison: all arms off except body-vec. B3 finding preserved —
-        // signature tokens + BM25 + rerank all over-rank ONE half of a pair.
+        // Comparison: keep body, file and folder context. Signature tokens,
+        // BM25 and reranking over-rank one half of a pair.
         // A3: folder_vec true — folder context anchors cross-project comparisons.
         QueryIntent::Comparison => ArmPolicy {
             body_vec: true,

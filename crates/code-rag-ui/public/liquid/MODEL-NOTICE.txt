@@ -1,0 +1,27 @@
+LiquidAI LFM3-1.7B
+
+Liquid AI, Inc. publishes the LFM3-1.7B text model, tokenizer, and ONNX
+exports. The browser runs the publisher's Q4F16 graph on WebGPU. The native
+CPU adapter uses the Q4 graph from the same revision. The model weights are
+licensed under the LFM Open License v1.0, included in MODEL-LICENSE.txt.
+
+Model
+https://huggingface.co/LiquidAI/LFM3-1.7B
+
+Pinned ONNX and tokenizer release
+https://huggingface.co/LiquidAI/LFM3-1.7B-ONNX/tree/57c125dfa29f2d39157e280b1d1f7480b8736d8d
+
+Runtime dependencies
+
+ONNX Runtime Web and ONNX Runtime Node 1.31.1 use the MIT license.
+Microsoft's license and third-party notices are included in
+licenses/onnxruntime-LICENSE.txt and licenses/onnxruntime-ThirdPartyNotices.txt.
+https://github.com/microsoft/onnxruntime/tree/v1.31.1
+
+Hugging Face @huggingface/tokenizers 0.2.0 uses the Apache License 2.0,
+included in licenses/tokenizers-LICENSE.txt.
+https://www.npmjs.com/package/@huggingface/tokenizers/v/0.2.0
+
+hash-wasm 4.12.0 uses the MIT license. Its license and the notices for the
+included hash implementations are in licenses/hash-wasm-LICENSE.txt.
+https://www.npmjs.com/package/hash-wasm/v/4.12.0

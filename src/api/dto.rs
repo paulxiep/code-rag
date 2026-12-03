@@ -23,6 +23,14 @@ pub struct ChatResponse {
     pub intent: QueryIntent,
 }
 
+/// Retrieved evidence and the prompt that the browser's answer provider consumes.
+#[derive(Debug, Serialize)]
+pub struct PreparedChat {
+    pub prompt: String,
+    pub sources: Vec<SourceInfo>,
+    pub intent: QueryIntent,
+}
+
 /// GET /health response
 #[derive(Debug, Serialize)]
 pub struct HealthResponse {

@@ -20,7 +20,8 @@ services:
       - PORT=3000
       - DB_PATH=/app/data/portfolio.lance
     env_file:
-      - .env
+      - path: .env
+        required: false
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/app/code-rag-chat", "--health"]

@@ -1,0 +1,750 @@
+[
+  {
+    "question": "How does intent classification gate which retrieval arms run?",
+    "assessment": "mixed",
+    "device": "Intel Xe-LPG",
+    "elapsedMs": 302403,
+    "referencePromptSha256": "0adf99fa96ed87eac311b1301a2bd1f775d37aba13cdc6e00c90919707e47972",
+    "matchesReferencePrompt": true,
+    "displayedAnswer": "Short answer:\nIntent classification produces a QueryIntent (or another intent) for each query. That intent is fed into arm_policy(classification.intent) (called from run_retrieval in crates/code-rag-ui/src/standalone_api.rs:127). ArmPolicy is a struct that encodes which retrieval arms are allowed for that intent; its boolean fields (body_vec, sig_vec, bm25, rerank, folder_vec, file_vec, cluster_vec) act as gates. For example:\n\nbody_vec is always true (unconditional baseline).\nfolder_vec (A2) is off for every intent until A3’s harness evaluation opens it for the right intents.\nfile_vec (A4) is set to true for all four intents.\ncluster_vec (R3) mirrors folder_vec.\nsig_vec is enabled only if any code chunk has a signature embedding (index.code_chunks.iter().any(|c| c.signature_embedding.is_some())).\n\nThe classification also triggers intent::pre_classify_comparison for unambiguous comparison cues, forcing a high‑confidence classification for the Comparison intent.\n\nIn run_search (code-rag-mcp/src/main.rs:274) the same flow is used: classify → route → arm policy. The routing config (intent::route) looks up the arm policy for the classified intent, so only the arms whose flags are true for that intent are executed. For “Comparison” queries the extra step of extracting comparators and running separate searches per comparator (then fusing results) is applied after the arm policy is selected.",
+    "sources": [
+      {
+        "project": "code-rag",
+        "label": "ArmPolicy",
+        "type": "code",
+        "path": "crates/code-rag-engine/src/intent.rs:412"
+      },
+      {
+        "project": "code-rag",
+        "label": "run_retrieval",
+        "type": "code",
+        "path": "crates/code-rag-ui/src/standalone_api.rs:127"
+      },
+      {
+        "project": "code-rag",
+        "label": "run_all",
+        "type": "code",
+        "path": "src/harness/runner.rs:73"
+      },
+      {
+        "project": "code-rag",
+        "label": "route",
+        "type": "code",
+        "path": "crates/code-rag-engine/src/intent.rs:620"
+      },
+      {
+        "project": "code-rag",
+        "label": "intent.rs",
+        "type": "file",
+        "path": "crates/code-rag-engine/src/intent.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/code-rag-engine/src/lib.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "run_search",
+        "type": "code",
+        "path": "crates/code-rag-mcp/src/main.rs:274"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag",
+        "type": "readme",
+        "path": "crates/code-rag-mcp/README.md"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag-mcp",
+        "type": "crate",
+        "path": "crates/code-rag-mcp"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/simulation/src/lib.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "harness",
+        "type": "folder",
+        "path": "src/harness"
+      }
+    ]
+  },
+  {
+    "question": "Why use dual-vector chunks (signature + body) instead of one?",
+    "assessment": "main mechanism correct",
+    "device": "Intel Xe-LPG",
+    "elapsedMs": 360447,
+    "referencePromptSha256": "e39c8499d1e4c9541efa9e9dd898c1a84843c5e3fdb498c98daec10ec5d435ac",
+    "matchesReferencePrompt": false,
+    "displayedAnswer": "Short answer:\nThe code‑rag pipeline stores two embeddings per chunk – one for the body (the actual code) and one for the signature/text (e.g., function name, comments, source‑line patterns). When DualEmbeddingConfig.enabled is true the CODE table gets a second column derived from the signature text, and the search routine (search_code_arm) can query both arms in parallel and then fuse them with RRF. This lets the system rank results by relevance (higher = better) or by L2 distance (lower = better) depending on the intent, and lets each intent decide whether to use the signature vector.\n\nWhere this shows up in the code\n\n| Piece | What it does | |-------|--------------| | DualEmbeddingConfig (crates/code-rag-engine/src/config.rs:43) | Defines enabled: bool. When true, the CODE table exposes a second vector column built from signature text. | | search_code_arm (crates/code-rag-ui/src/search.rs:70) | Takes use_hybrid and use_sig_vec flags. It computes body_vec (top‑k of query embedding) and optionally sig_vec (top‑k of signature embedding). It chains the three arms (body_vec, bm25, sig_vec) and fuses them with rrf_fuse. Returns (fused, true) where true means scores are higher‑better RRF scores. | | EmbeddedChunk (crates/code-rag-ui/src/data.rs:14) | Holds chunk, embedding, and signature_embedding: Option<Vec<f32>>. The signature_embedding field is None for chunks that have no signature; passing an all‑None vector is equivalent to the pre‑B5 single‑vector ingest. | | upsert_code_chunks (crates/code-rag-store/src/vector_store.rs:178 & async at 3438) | Accepts signature_embeddings: Vec<Option<Vec<f32>>> and forwards it to code_chunks_to_batch. The signature embeddings are aligned 1:1 with chunks, with None for signature‑less chunks. |\n\nWhy it matters\n\nRicher retrieval: Captures both the semantic meaning of the code body and the signature/textual patterns (e.g., specific keywords, comments). A single body‑only vector would discard the signature information.\nParallel search: search_code_arm can run the BM25 search for the hybrid arm and the signature‑text search for the sig‑vec arm in parallel, then fuses the results via RRF.\nIntent‑aware selection: The per‑intent arm policy decides whether to use sig_vec; the function returns the appropriate flag (true for RRF scores, false for raw L2 distances).\nFlexibility: EmbeddedChunk and upsert_code_chunks handle optional signature embeddings, letting the system fall back to a single‑vector ingest when no signature exists.\n\nIn short, dual‑vector chunks give the pipeline two complementary representations (body + signature) and let the retrieval engine combine them intelligently, which improves relevance for both content‑based and signature‑based queries.",
+    "sources": [
+      {
+        "project": "code-rag",
+        "label": "DualEmbeddingConfig",
+        "type": "code",
+        "path": "crates/code-rag-engine/src/config.rs:43"
+      },
+      {
+        "project": "code-rag",
+        "label": "search_code_arm",
+        "type": "code",
+        "path": "crates/code-rag-ui/src/search.rs:70"
+      },
+      {
+        "project": "code-rag",
+        "label": "upsert_code_chunks",
+        "type": "code",
+        "path": "crates/code-rag-store/src/vector_store.rs:178"
+      },
+      {
+        "project": "code-rag",
+        "label": "EmbeddedChunk",
+        "type": "code",
+        "path": "crates/code-rag-ui/src/data.rs:14"
+      },
+      {
+        "project": "code-rag",
+        "label": "upsert_code_chunks",
+        "type": "code",
+        "path": "crates/code-rag-store/src/vector_store.rs:3438"
+      },
+      {
+        "project": "code-rag",
+        "label": "vector_store.rs",
+        "type": "file",
+        "path": "crates/code-rag-store/src/vector_store.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/parallel/src/lib.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/code-rag-ingest/src/lib.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag",
+        "type": "readme",
+        "path": "crates/code-rag-mcp/README.md"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag-mcp",
+        "type": "crate",
+        "path": "crates/code-rag-mcp"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan-rpc-macros",
+        "type": "crate",
+        "path": "rpc/rust/caravan-rpc-macros"
+      }
+    ]
+  },
+  {
+    "question": "How does graph RAG protect call-graph chunks from reranker demotion?",
+    "assessment": "mixed",
+    "device": "Intel Xe-LPG",
+    "elapsedMs": 183198,
+    "referencePromptSha256": "ee5f2146d6f33cc0b7d4ade7064204c16d43734dbe4f1bea67752967763c078f",
+    "matchesReferencePrompt": true,
+    "displayedAnswer": "Short answer:\nGraph RAG keeps call‑graph chunks safe from the reranker’s demotion by recording every graph‑chunk ID—including collisions with existing vector entries—in a graph_ids set that the caller (e.g., reserve_graph_slots) uses to reserve those chunks.\n\nHow it works (code references):\n\n| Step | Function / File | What it does | |------|-----------------|--------------| | 1. Merge | merge_graph_chunks in crates/code-rag-engine/src/graph.rs:458 | Takes existing (vector‑ranked chunks) and graph_chunks (graph‑confirmed chunks). For each graph chunk: <br>• If its chunk_id isn’t in existing, it’s added to the merged vector. <br>• If it is a collision, the existing vector entry is kept (its semantic score stays) and the graph chunk’s ID is added to graph_ids. | | 2. WASM client | augment_with_graph_wasm in crates/code-rag-ui/src/standalone_api.rs:489 | Calls the same graph::merge_graph_chunks and then extracts graph_scored from the result. It returns (merged_chunks, graph_ids). The graph_ids set includes all graph chunk IDs, even collisions. | | 3. Protection | Callers (e.g., reserve_graph_slots) | Use the returned graph_ids to reserve those chunks post‑rerank. Because the set contains the structural proof (actual AST call edges) that vector similarity missed, the reranker cannot demote them. |\n\nKey points\n\nThe graph‑confirmed chunks carry structural proof (real AST call edges) that pure vector similarity scores may miss.\nmerge_graph_chunks and augment_with_graph_wasm both return a HashSet<String> named graph_ids that holds every graph chunk ID, collisions included.\nCallers invoke reserve_graph_slots with this set, ensuring those chunks are kept from being demoted by the reranker.\n\nSo, by explicitly recording all graph chunk IDs (including collisions) in graph_ids, graph RAG prevents the reranker from demoting call‑graph chunks that have genuine structural edges.",
+    "sources": [
+      {
+        "project": "code-rag",
+        "label": "merge_graph_chunks",
+        "type": "code",
+        "path": "crates/code-rag-engine/src/graph.rs:458"
+      },
+      {
+        "project": "code-rag",
+        "label": "augment_with_graph_wasm",
+        "type": "code",
+        "path": "crates/code-rag-ui/src/standalone_api.rs:489"
+      },
+      {
+        "project": "code-rag",
+        "label": "unique_chunk_for_identifier",
+        "type": "code",
+        "path": "crates/code-rag-engine/src/graph.rs:60"
+      },
+      {
+        "project": "code-rag",
+        "label": "Err",
+        "type": "code",
+        "path": "crates/code-rag-engine/src/intent.rs:23"
+      },
+      {
+        "project": "code-rag",
+        "label": "graph.rs",
+        "type": "file",
+        "path": "crates/code-rag-engine/src/graph.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag",
+        "type": "readme",
+        "path": "crates/code-rag-mcp/README.md"
+      },
+      {
+        "project": "code-rag",
+        "label": "load_call_graph",
+        "type": "code",
+        "path": "crates/code-rag-mcp/src/main.rs:332"
+      },
+      {
+        "project": "code-rag",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/code-rag-ingest/src/lib.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/code-raptor/src/lib.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag-mcp",
+        "type": "crate",
+        "path": "crates/code-rag-mcp"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag-types",
+        "type": "crate",
+        "path": "crates/code-rag-types"
+      }
+    ]
+  },
+  {
+    "question": "How does the Caravan compiler emit docker-compose overrides?",
+    "assessment": "main mechanism correct",
+    "device": "Intel Xe-LPG",
+    "elapsedMs": 89324,
+    "referencePromptSha256": "4003545f0ae57907a28012794b684e0cd9d43b8ae56421d06c879d61aeda3514",
+    "matchesReferencePrompt": true,
+    "displayedAnswer": "The Caravan compiler emits docker-compose overrides via two key functions in the internal/compiler/emit module:\n\nEmitComposeOverride (internal/compiler/emit/compose.go:53)\n\nBuilds a docker-compose override YAML for a resolved target, layered on top of the user's hand-authored docker-compose.yaml.\nInjects CARAVAN_RPC_PEERS into consumer entries and spawns a peer service per container-mode seam.\nUses userRepoName to prefix Rust peer-service build: directives with <userRepoName>/infra/... (omitted when empty for back-compat).\n\nEmitFargateBuildOverride (internal/compiler/emit/compose_fargate_build.go:32)\n\nEmits a docker-compose file containing one build:-only service per Lambda seam for Fargate targets.\nUses seam.image_target (or host.RuntimeTarget fallback) to select the slim Dockerfile stage per seam.\nEmits per-seam ECR tags lambda-<seam> and tags + pushes Lambda images via caravan's build process.\n\nBoth functions operate on the ResolvedPlan (rp) and target-specific seam data, constructing YAML nodes for services, headers, and environment variables.",
+    "sources": [
+      {
+        "project": "caravan",
+        "label": "EmitFargateBuildOverride",
+        "type": "code",
+        "path": "internal/compiler/emit/compose_fargate_build.go:32"
+      },
+      {
+        "project": "caravan",
+        "label": "EmitComposeOverride",
+        "type": "code",
+        "path": "internal/compiler/emit/compose.go:53"
+      },
+      {
+        "project": "caravan",
+        "label": "buildComposeArgs",
+        "type": "code",
+        "path": "cmd/caravan/up.go:339"
+      },
+      {
+        "project": "caravan",
+        "label": "runUp",
+        "type": "code",
+        "path": "cmd/caravan/up.go:35"
+      },
+      {
+        "project": "caravan",
+        "label": "BaseComposeBuild",
+        "type": "code",
+        "path": "internal/compiler/emit/base_compose_scan.go:126"
+      },
+      {
+        "project": "caravan",
+        "label": "compose_fargate_build.go",
+        "type": "file",
+        "path": "internal/compiler/emit/compose_fargate_build.go"
+      },
+      {
+        "project": "caravan",
+        "label": "compose.go",
+        "type": "file",
+        "path": "internal/compiler/emit/compose.go"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan",
+        "type": "readme",
+        "path": "rpc/elixir/README.md"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan",
+        "type": "readme",
+        "path": "README.md"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan",
+        "type": "readme",
+        "path": "rpc/typescript/README.md"
+      },
+      {
+        "project": "caravan",
+        "label": "src",
+        "type": "module_doc",
+        "path": "rpc/rust/caravan-rpc/src/lib.rs"
+      },
+      {
+        "project": "caravan",
+        "label": "hcl",
+        "type": "folder",
+        "path": "internal/compiler/emit/hcl"
+      },
+      {
+        "project": "caravan",
+        "label": "src",
+        "type": "folder",
+        "path": "rpc/rust/caravan-rpc/src"
+      },
+      {
+        "project": "caravan",
+        "label": "emit",
+        "type": "folder",
+        "path": "internal/compiler/emit"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan",
+        "type": "folder",
+        "path": "cmd/caravan"
+      },
+      {
+        "project": "caravan",
+        "label": "src",
+        "type": "module_doc",
+        "path": "rpc/rust/caravan-rpc-macros/src/lib.rs"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan-rpc",
+        "type": "crate",
+        "path": "rpc/rust/caravan-rpc"
+      },
+      {
+        "project": "code-rag",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/code-rag-llm/src/lib.rs"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan-rpc-macros",
+        "type": "crate",
+        "path": "rpc/rust/caravan-rpc-macros"
+      },
+      {
+        "project": "code-rag",
+        "label": "code-rag-engine",
+        "type": "crate",
+        "path": "crates/code-rag-engine"
+      }
+    ]
+  },
+  {
+    "question": "How does the wagon macro turn a Rust trait into an HTTP client and server pair?",
+    "assessment": "main mechanism correct",
+    "device": "NVIDIA RTX 5080",
+    "elapsedMs": 47462,
+    "referencePromptSha256": "7d71f11790d7daf1946b4fc9867ce01ae7f4b5856e7807b1bcb82a259372bcf1",
+    "matchesReferencePrompt": true,
+    "displayedAnswer": "Based on the provided documentation, the wagon macro in caravan-rpc-macros (located in rpc/rust/caravan-rpc-macros/src/lib.rs:58) expands a trait into a trait implementation for an HTTP client and a router builder. Here's how it works:\n\nKey Steps in wagon Macro:\n\nParse Attributes:\n\nDetects optional #[wagon(identity)] attribute (opt-out for identity expansion).\nIf present, returns the item unchanged (identity).\n\nClassify Trait Mode:\n\nUses classify_trait to determine the mode (Sync or Async) based on the trait's signature.\n\nExpand Trait:\n\nCalls expand_trait(&parsed, mode) to generate:\nClient methods: Emits impl Trait for <Trait>HttpClient using dispatch_sync (sync) or dispatch_async (async).\nServer handler bindings: Adds methods to the router via .add_method(...).\nRouter builder: Produces build_<trait>_router(impl_arc) for the axum router.\n\nOutput:\n\nEmits the original trait, plus:\nA new struct #client_struct with a peer: PeerEntry field.\nimpl #client_struct with:\nnew(base_url) constructor (sets HTTP peer URL).\nfrom_peer(peer) method.\nimpl #client_struct methods (e.g., fn foo()) that dispatch calls over the wire via HTTP/Lambda.\nExample Flow:\nFor a sync trait without async fn, it generates:\nimpl Trait for <Trait>HttpClient { fn method() }\n\nand an axum router via build_trait_router(impl_arc).\nFor async traits, it adds #[async_trait::async_trait] to the impl.\nWhy?\nSeparates client (remote calls) and server (local dispatch) logic.\nUses PeerEntry to branch dispatch between HTTP bearer and Lambda-SigV4 paths at runtime.\nEnables conditional seams (e.g., optional rerankers) via try_client for runtime selection.\n\nReference: expand_trait in caravan-rpc-macros/src/lib.rs:252 and wagon attribute definition in caravan-rpc-macros/src/lib.rs:58.",
+    "sources": [
+      {
+        "project": "caravan",
+        "label": "HttpServerFactory",
+        "type": "code",
+        "path": "rpc/rust/caravan-rpc/src/lib.rs:139"
+      },
+      {
+        "project": "caravan",
+        "label": "HttpAdapterFactory",
+        "type": "code",
+        "path": "rpc/rust/caravan-rpc/src/lib.rs:112"
+      },
+      {
+        "project": "caravan",
+        "label": "expand_trait",
+        "type": "code",
+        "path": "rpc/rust/caravan-rpc-macros/src/lib.rs:252"
+      },
+      {
+        "project": "caravan",
+        "label": "src",
+        "type": "module_doc",
+        "path": "rpc/rust/caravan-rpc/src/lib.rs"
+      },
+      {
+        "project": "caravan",
+        "label": "try_client",
+        "type": "code",
+        "path": "rpc/rust/caravan-rpc/src/lib.rs:295"
+      },
+      {
+        "project": "caravan",
+        "label": "wagon",
+        "type": "code",
+        "path": "rpc/rust/caravan-rpc-macros/src/lib.rs:58"
+      },
+      {
+        "project": "caravan",
+        "label": "src",
+        "type": "module_doc",
+        "path": "rpc/rust/caravan-rpc-macros/src/lib.rs"
+      },
+      {
+        "project": "caravan",
+        "label": "lib.rs",
+        "type": "file",
+        "path": "rpc/rust/caravan-rpc-macros/src/lib.rs"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "invoice-parse",
+        "type": "readme",
+        "path": "libs/shared-rs/README.md"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan-rpc-macros",
+        "type": "crate",
+        "path": "rpc/rust/caravan-rpc-macros"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "agents",
+        "type": "crate",
+        "path": "crates/agents"
+      }
+    ]
+  },
+  {
+    "question": "Why is invoice confidence computed from validation rules instead of LLM self-report?",
+    "assessment": "main mechanism correct",
+    "device": "NVIDIA RTX 5080",
+    "elapsedMs": 114793,
+    "referencePromptSha256": "71815382d33ed5c4b0c632f0caa88d63d9b2f56e059d2b21f4c1ec95b78be2de",
+    "matchesReferencePrompt": true,
+    "displayedAnswer": "Why confidence comes from the validation rules, not from the LLM’s self‑report\n\nIn services/processing/invoice_processing/validation.py the function compute_confidence (line 173) is explicitly documented to not use LLM self‑reported confidence (FM‑8.1).\nvalidate_extraction (line 196) builds a list of ValidationCheck objects by calling the various validation helpers (validate_vat_math, validate_line_items_sum, validate_dates, validate_field_completeness) and then feeds those results, together with the average OCR confidence, into compute_confidence.\nThe resulting ValidationResult contains the check pass rate, OCR confidence, and field‑completeness ratio as inputs to the scoring formula (50 % check pass rate, 30 % OCR confidence, 20 % field completeness).\n\nWhy this matters\n\nThe validation pipeline is objective and reproducible: it runs concrete checks (e.g., VAT math, line‑item sums, date parsing, field completeness) and uses OCR confidence from the extracted text.\nRelying on the LLM’s own confidence estimate would be subjective and potentially biased (e.g., the model may over‑state its certainty or be manipulated).\nBy deriving confidence from these validation signals, the system satisfies the “FM‑8.1” requirement and provides a transparent, auditable score for downstream Lambda placement (e.g., prod-mixed/lambda-slim).\n\nSo, invoice confidence is computed from the validation rules because it is grounded in the actual checks and OCR quality of the extracted invoice data, rather than in the LLM’s self‑reported confidence.",
+    "sources": [
+      {
+        "project": "invoice-parse",
+        "label": "compute_confidence",
+        "type": "code",
+        "path": "services/processing/invoice_processing/validation.py:173"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "invoice-parse",
+        "type": "readme",
+        "path": "README.md"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "validate_extraction",
+        "type": "code",
+        "path": "services/processing/invoice_processing/validation.py:196"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "validate",
+        "type": "code",
+        "path": "services/processing/invoice_processing/validation.py:248"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "validate",
+        "type": "code",
+        "path": "services/processing/invoice_processing/validation.py:258"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "validation.py",
+        "type": "file",
+        "path": "services/processing/invoice_processing/validation.py"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "ValidateExtraction",
+        "type": "code",
+        "path": "services/processing/invoice_processing/validation.py:237"
+      },
+      {
+        "project": "invoice-parse",
+        "label": "invoice_processing",
+        "type": "folder",
+        "path": "services/processing/invoice_processing"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/agents/src/lib.rs"
+      },
+      {
+        "project": "code-rag",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/code-rag-llm/src/lib.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "quant",
+        "type": "crate",
+        "path": "crates/quant"
+      }
+    ]
+  },
+  {
+    "question": "Why split agents into three tiers instead of a continuous spectrum?",
+    "assessment": "mixed",
+    "device": "NVIDIA RTX 5080",
+    "elapsedMs": 83499,
+    "referencePromptSha256": "a42b165004ee476d2af4f976ed23756cdc19b44e516d0a89f06f2c5800b2b8d7",
+    "matchesReferencePrompt": true,
+    "displayedAnswer": "Why Split Agents into Three Tiers Instead of a Continuous Spectrum?\n\nThe tiered architecture (Tier 1, Tier 2, Tier 3) is a deliberate design choice for scalability, resource management, and modularity in large-scale simulations. Here’s why three discrete tiers are used rather than a continuous spectrum:\n\n1. Tiered Execution Frequency & Resource Allocation\nTier 1: Executed every tick (high-frequency, real-time decisions).\nHandles core trading logic (e.g., BollingerReversion, MomentumTrader strategies).\nUses AgentOrchestrator to manage t1_indices for immediate action.\nTier 2: Triggered only when conditions are met (e.g., compute_triggered, collect_triggered).\nIncludes reactive agents like SectorRotator, NoiseTrader, and MarketMaker.\nUses t2_indices for conditional execution.\nTier 3: Background pool for long-term accounting and optimization (e.g., BackgroundAgentPool, ExponentialPriceSpread).\nRuns asynchronously via generate, init_sectors, and accounting_mut.\nManages BackgroundPoolConfig and PoolContext for large-scale data.\n\nWhy not continuous?\nA continuous spectrum would require dynamic, per-tick adjustments and complex state management. Tiers simplify execution logic, reduce overhead, and allow dedicated resources for each tier’s needs (e.g., Tier 3 for heavy computation).\n\n2. Modular Strategy Implementation\nTier 1 contains core strategies (strategies module: BollingerReversion, MomentumTrader, etc.).\nTier 2 includes reactive agents (ReactiveAgent, WakeConditionIndex) and sector rotators (SectorRotator).\nTier 3 handles background accounting (BackgroundPoolAccounting, RealizedPnl) and large-scale data (SymbolStats, SizeDistribution).\n\nWhy not continuous?\nModular tiers let each tier specialize in distinct roles (real-time vs. reactive vs. background), avoiding tangled logic. A continuous spectrum would blur responsibilities and complicate state tracking.\n\n3. Scalability for 100,000+ Agents\nThe total_agents function (crates/simulation/src/sim_config.rs:623) sums total_tier1_agents() + num_tier2_agents (Tier 3 is optional).\nTier 3’s BackgroundAgentPool manages BackgroundPoolConfig and PoolContext for efficient resource reuse.\nWhy not continuous?\nDiscrete tiers enable parallel processing and efficient memory allocation.\nA continuous spectrum would require dynamic pool sizing and complex scheduling, increasing overhead.\n4. Hook-Based Observation & Event Loop\nThe simulation’s Simulation.step() (in src module) uses tick-based event loop and hook-based observation (V3.6).\nTiers align with event triggers:\nTier 1: Every tick.\nTier 2: On condition updates (compute_condition_update, compute_exit_trigger).\nTier 3: Background, non-tick-driven.\n\nWhy not continuous?\nTiers match the simulation’s discrete tick structure and observation hooks, ensuring predictable execution and easier debugging.\n\nSummary\n\n| Tier | Frequency | Purpose | Key Components | |------|-----------|---------|----------------| | Tier 1 | Every tick | Core strategies (e.g., BollingerReversion) | strategies module | | Tier 2 | On trigger | Reactive agents (e.g., SectorRotator, MarketMaker) | tier2 subfolders | | Tier 3 | Background | Accounting, large-scale data | tier3 module |\n\nContinuous spectrum would sacrifice modularity, scalability, and alignment with the tick-based event loop. The three-tier design balances real-time responsiveness, reactive adaptation, and background optimization.",
+    "sources": [
+      {
+        "project": "quant-trading-gym",
+        "label": "tier3_count",
+        "type": "code",
+        "path": "crates/tui/src/widgets/stats_panel.rs:90"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "AgentOrchestrator",
+        "type": "code",
+        "path": "crates/simulation/src/subsystems/agents.rs:19"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "Tier1AgentType",
+        "type": "code",
+        "path": "crates/simulation/src/sim_config.rs:52"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "total_agents",
+        "type": "code",
+        "path": "crates/simulation/src/sim_config.rs:623"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "with_tiers",
+        "type": "code",
+        "path": "crates/simulation/src/hooks.rs:246"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/agents/src/lib.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "lib.rs",
+        "type": "file",
+        "path": "crates/agents/src/lib.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "tier1.rs",
+        "type": "file",
+        "path": "crates/simulation/src/agent_factory/tier1.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "tier1",
+        "type": "folder",
+        "path": "crates/agents/src/tier1"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "tier2",
+        "type": "folder",
+        "path": "crates/agents/src/tier2"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "tier3",
+        "type": "folder",
+        "path": "crates/agents/src/tier3"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "strategies",
+        "type": "folder",
+        "path": "crates/agents/src/tier1/strategies"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "quant-trading-gym",
+        "type": "readme",
+        "path": "README.md"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "agents",
+        "type": "crate",
+        "path": "crates/agents"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan",
+        "type": "readme",
+        "path": "README.md"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/simulation/src/lib.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "quant-trading-gym",
+        "type": "crate",
+        "path": ""
+      },
+      {
+        "project": "caravan",
+        "label": "src",
+        "type": "module_doc",
+        "path": "rpc/rust/caravan-rpc-macros/src/lib.rs"
+      },
+      {
+        "project": "catan",
+        "label": "catan",
+        "type": "readme",
+        "path": "catan/README.md"
+      },
+      {
+        "project": "caravan",
+        "label": "caravan-rpc-macros",
+        "type": "crate",
+        "path": "rpc/rust/caravan-rpc-macros"
+      }
+    ]
+  },
+  {
+    "question": "Explain Effect and Element in 7 wonders",
+    "assessment": "materially misleading",
+    "device": "NVIDIA RTX 5080",
+    "elapsedMs": 42298,
+    "referencePromptSha256": "6d90223af96487049f18a71772d601778084d8ba52ccb90ef9e34ff3dca2a018",
+    "matchesReferencePrompt": true,
+    "displayedAnswer": "Effect and Element in 7_wonders (7_wonders)\nEffect\nDefinition: An Effect is a class (or instance) that modifies the game state when applied to a board or player. It represents a special ability or rule triggered by a card or wonder.\nKey Functions:\napply(board, *args): Sets board.wonder_effects[self.x] = True (from 7_wonders/effects.py:155).\nUsed in apply_card and apply_final logic to activate effects tied to specific cards or wonders.\nPurpose: Defines how cards/wonders interact with the board (e.g., granting effects like discounts, guilds, or wonder names).\nElement\nDefinition: Element (e.g., MultiBinary, Box, Discrete) defines the structure of game state observations and actions. It represents categories like production, sellable items, colors, science, chain discounts, guilds, wonder effects, wonder names, and sides.\nKey Usage:\nIn Game.__init__ and Game.setup, board_space and observation_space use Element types (e.g., Box, MultiBinary, Discrete) to encode board states.\nExample: board_space includes dimensions for production/sellable boxes, coins army points, colors, science, chain discounts, guilds, wonder effects, wonder names, and sides.\nPurpose: Structures the observation/action space for the environment (Gymnasium Env Interface), enabling RL agents to process game states.\nKey Relationships\nEffects are applied via apply methods (e.g., apply_card, apply_final) to modify board states (e.g., enabling wonder_effects).\nElements define the granularity of game state (e.g., MultiBinary for binary flags like \"chain\" or \"discount\", Box for numeric ranges like coin counts).\n\nNote: The exact implementation of Effect and Element classes is in 7_wonders/elements.py and 7_wonders/game.py, but specifics are shared via elements.py's add_resource, add_wildcard, etc. methods.",
+    "sources": [
+      {
+        "project": "7_wonders",
+        "label": "elements.py",
+        "type": "file",
+        "path": "7_wonders/elements.py"
+      },
+      {
+        "project": "7_wonders",
+        "label": "7_wonders",
+        "type": "folder",
+        "path": "7_wonders"
+      },
+      {
+        "project": "7_wonders",
+        "label": "7_wonders",
+        "type": "readme",
+        "path": "7_wonders/README.md"
+      },
+      {
+        "project": "7_wonders",
+        "label": "build_wonder",
+        "type": "code",
+        "path": "7_wonders/elements.py:126"
+      },
+      {
+        "project": "7_wonders",
+        "label": "__init__",
+        "type": "code",
+        "path": "7_wonders/game.py:17"
+      },
+      {
+        "project": "7_wonders",
+        "label": "Game",
+        "type": "code",
+        "path": "7_wonders/game.py:16"
+      },
+      {
+        "project": "7_wonders",
+        "label": "apply",
+        "type": "code",
+        "path": "7_wonders/effects.py:155"
+      },
+      {
+        "project": "7_wonders",
+        "label": "apply",
+        "type": "code",
+        "path": "7_wonders/effects.py:113"
+      },
+      {
+        "project": "catan",
+        "label": "catan",
+        "type": "readme",
+        "path": "catan/README.md"
+      },
+      {
+        "project": "7_wonders",
+        "label": "src",
+        "type": "folder",
+        "path": "7_wonders/src"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "quant-trading-gym",
+        "type": "crate",
+        "path": ""
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/storage/src/lib.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "src",
+        "type": "module_doc",
+        "path": "crates/simulation/src/lib.rs"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "types",
+        "type": "crate",
+        "path": "crates/types"
+      },
+      {
+        "project": "quant-trading-gym",
+        "label": "quant",
+        "type": "crate",
+        "path": "crates/quant"
+      }
+    ]
+  }
+]

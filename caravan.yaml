@@ -9,7 +9,7 @@
 #   * Embedder      — full HTTP codegen since M2.
 #   * Reranker      — full HTTP codegen since M5 (RerankResult wire shim
 #                     in code-rag-store landed at M5 Session 1).
-#   * LlmClient     — full HTTP codegen since M5 (RigGeminiImpl moved
+#   * LlmClient     — full HTTP codegen since M5 (the adapter moved
 #                     to the dedicated code-rag-llm crate at M5 Session 2
 #                     so synthetic peer services can build against it).
 #   * VectorReader  — full HTTP codegen since M2 (async-trait support);
@@ -38,13 +38,6 @@ entries:
     # flips to `container` mode (via `caravan_rpc::run_or_serve`
     # detouring based on CARAVAN_RPC_ROLE).
     runtime_target: chat
-    # `.env` (path-style relative to compose project dir = code-rag/)
-    # holds GEMINI_API_KEY + other runtime secrets. The chat container
-    # already pulls this via the hand-authored base compose; Caravan
-    # also inherits it onto Rust peer services that reuse the chat
-    # image, because the peer runs the same binary and AppState init
-    # constructs the same impls (which read the same env vars).
-    env_file: .env
 
 # Seam declarations match the #[wagon] traits in
 # crates/code-rag-store/src/seams.rs. All four are full HTTP codegen
@@ -72,10 +65,10 @@ seams:
     service_name: vector-reader
 
   LlmClient:
-    # RigGeminiImpl lives in code-rag-llm (M5 crate extraction). The
+    # LocalLlmClient lives in code-rag-llm (M5 crate extraction). The
     # peer's `run_or_serve` builds the router off the same impl the
     # chat binary's AppState constructed via `provide()`.
-    impl: code_rag_llm::RigGeminiImpl
+    impl: code_rag_llm::LocalLlmClient
     service_name: llm-client
 
   IntentClassifier:

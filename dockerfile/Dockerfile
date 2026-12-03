@@ -96,15 +96,27 @@ RUN cd crates/code-rag-ui && trunk build --release
 # ============================================================
 # Target: chat - The query server (default)
 # ============================================================
-FROM gcr.io/distroless/cc-debian13:nonroot AS chat
+FROM node:24-bookworm-slim AS native-generation
+WORKDIR /opt/native-generation
+COPY code-rag/native-generation/package*.json ./
+# CPU kernels are included in the package. Exclude optional GPU downloads
+# and the bindings for other operating systems/architectures from the image.
+RUN npm ci --ignore-scripts --omit=dev --no-audit --no-fund && \
+    find node_modules/onnxruntime-node/bin/napi-v6 -mindepth 1 -maxdepth 1 ! -name linux -exec rm -rf {} + && \
+    find node_modules/onnxruntime-node/bin/napi-v6/linux -mindepth 1 -maxdepth 1 ! -name "$(node -p process.arch)" -exec rm -rf {} +
+
+FROM gcr.io/distroless/nodejs24-debian13:nonroot AS chat
 
 WORKDIR /app
 
 COPY --from=builder /build/target/release/code-rag-chat ./code-rag-chat
 COPY --from=builder /build/crates/code-rag-ui/dist ./dist
+COPY --from=native-generation /opt/native-generation/node_modules ./native-generation/node_modules
 
 ENV DB_PATH=/app/data/portfolio.lance
 ENV UI_DIST=/app/dist
+ENV PATH="/nodejs/bin:/usr/local/bin:/usr/bin:/bin"
+ENV LOCAL_MODEL_CACHE_DIR=/tmp/.cache/portfolio-generation
 ENV RUST_LOG=info
 ENV HOST=0.0.0.0
 ENV PORT=3000
@@ -113,6 +125,7 @@ ENV FASTEMBED_CACHE_DIR=/tmp/.cache
 
 EXPOSE 3000
 
+ENTRYPOINT []
 CMD ["/app/code-rag-chat"]
 
 # ============================================================

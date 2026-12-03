@@ -13,6 +13,10 @@ Guidelines:
 - Be concise but thorough
 - When explaining code, focus on what it does and why, not line-by-line narration"#;
 
+// Bound retrieved input before tokenization so a large file cannot consume the
+// local model's entire context. The question and system prompt are added later.
+const MAX_EVIDENCE_BYTES: usize = 12_000;
+
 /// Format retrieved chunks into context for the LLM
 pub fn build_context(result: &RetrievalResult) -> String {
     let mut sections = Vec::new();
@@ -61,6 +65,21 @@ pub fn build_context(result: &RetrievalResult) -> String {
         return "No relevant code or documentation found.".into();
     }
 
+    // Preserve each retrieved evidence type. Short sections lend unused space
+    // to longer ones, without changing the ordering of any retrieval results.
+    let mut lengths: Vec<_> = sections.iter().map(String::len).collect();
+    lengths.sort_unstable();
+    let mut remaining = MAX_EVIDENCE_BYTES - 2 * (sections.len() - 1);
+    for (i, length) in lengths.into_iter().enumerate() {
+        let cap = remaining / (sections.len() - i);
+        if length > cap {
+            for section in &mut sections {
+                section.truncate(section.floor_char_boundary(cap));
+            }
+            break;
+        }
+        remaining -= length;
+    }
     sections.join("\n\n")
 }
 
@@ -74,12 +93,12 @@ fn format_code_section(chunks: &[ScoredChunk<CodeChunk>]) -> String {
             chunk.identifier, chunk.project_name, chunk.file_path, chunk.start_line,
         ));
         if let Some(ref doc) = chunk.docstring {
-            out.push_str(&format!("**Docs:** {}\n", doc));
+            out.push_str(&format!("**Docs:** {}\n", truncate(doc, 600)));
         }
         out.push_str(&format!(
             "```{}\n{}\n```\n",
             chunk.language,
-            chunk.code_content.trim()
+            truncate(chunk.code_content.trim(), 2400)
         ));
     }
 
@@ -198,17 +217,15 @@ pub fn build_prompt(query: &str, context: &str) -> String {
     )
 }
 
-/// Truncate string to max characters, respecting word boundaries
-fn truncate(s: &str, max_chars: usize) -> &str {
-    if s.len() <= max_chars {
+/// Truncate to a UTF-8 byte budget, preferring a preceding word break.
+fn truncate(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
         return s;
     }
 
     // Find last space before limit
-    s[..max_chars]
-        .rfind(' ')
-        .map(|idx| &s[..idx])
-        .unwrap_or(&s[..max_chars])
+    let prefix = &s[..s.floor_char_boundary(max_bytes)];
+    prefix.rfind(' ').map(|idx| &s[..idx]).unwrap_or(prefix)
 }
 
 #[cfg(test)]
@@ -535,5 +552,25 @@ mod tests {
     fn test_truncate_at_word_boundary() {
         let result = truncate("hello world foo bar", 12);
         assert_eq!(result, "hello world");
+    }
+
+    #[test]
+    fn oversized_evidence_keeps_other_sections_and_valid_utf8() {
+        let mut folder = sample_folder_chunk();
+        folder.summary_text = "界".repeat(MAX_EVIDENCE_BYTES);
+        let result = RetrievalResult {
+            folder_chunks: vec![scored(folder, 1.0)],
+            code_chunks: vec![scored(sample_code_chunk(), 0.9)],
+            readme_chunks: vec![],
+            crate_chunks: vec![],
+            module_doc_chunks: vec![],
+            file_chunks: vec![],
+            cluster_chunks: vec![],
+            intent: QueryIntent::Implementation,
+        };
+        let context = build_context(&result);
+        assert!(context.len() <= MAX_EVIDENCE_BYTES);
+        assert!(context.contains("process_data"));
+        assert_eq!(truncate("文書", 4), "文");
     }
 }

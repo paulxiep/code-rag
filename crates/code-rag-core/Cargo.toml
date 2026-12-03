@@ -11,13 +11,16 @@ edition = "2024"
 # HTTP routing (`router`, `handlers`), askama templates, and the
 # binary-only `main.rs` stay in the chat root crate.
 
+[features]
+legacy-gemini = ["code-rag-llm/legacy-gemini"]
+
 [dependencies]
 code-rag-types = { path = "../code-rag-types" }
 code-rag-engine = { path = "../code-rag-engine" }
 code-rag-store = { path = "../code-rag-store" }
 # M5: LLM impls live in their own library crate so the synthetic peer
-# can build against them. `code-rag-core::AppState::from_config`
-# constructs RigGeminiImpl from this crate.
+# can build against them. `code-rag-core::AppState::local`
+# registers the process-backed model adapter from this crate.
 code-rag-llm = { path = "../code-rag-llm" }
 caravan-rpc = { workspace = true }
 

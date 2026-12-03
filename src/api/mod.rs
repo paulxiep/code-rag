@@ -24,6 +24,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         // JSON API routes
         .route("/chat", post(handlers::chat))
+        .route("/chat/prepare", post(handlers::prepare_chat))
         .route("/projects", get(handlers::list_projects))
         .route("/health", get(handlers::health))
         // Serve WASM UI — static files + SPA fallback to index.html

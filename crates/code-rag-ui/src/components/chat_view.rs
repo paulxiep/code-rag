@@ -4,7 +4,7 @@ use wasm_bindgen_futures::spawn_local;
 
 #[cfg(not(feature = "standalone"))]
 use crate::api;
-use crate::api::ChatResponse;
+use crate::api::{ChatResponse, SourceInfo};
 use crate::components::{IntentBadge, SourcesPanel};
 
 const SUGGESTIONS: &[&str] = &[
@@ -34,27 +34,12 @@ struct AssistantMessage {
 #[component]
 pub fn ChatView(#[allow(unused_variables)] api_base: String) -> impl IntoView {
     let (messages, set_messages) = signal(Vec::<ChatMessage>::new());
+    let (pending_sources, set_pending_sources) = signal(None::<Vec<SourceInfo>>);
     let (input, set_input) = signal(String::new());
     let (loading, set_loading) = signal(false);
     let textarea_ref = NodeRef::<Textarea>::new();
-    // R5: one-shot anchor chunk_id for the NEXT submit — set by the topology
-    // click-a-node path, consumed (and cleared) by `on_submit`. Manual
-    // submissions never see a stale anchor.
     #[cfg(feature = "standalone")]
-    let pending_anchor: StoredValue<Option<String>> = StoredValue::new(None);
-
-    // Standalone mode: grab context signals set up by main.rs
-    #[cfg(feature = "standalone")]
-    let index_signal = use_context::<RwSignal<Option<std::sync::Arc<crate::data::ChunkIndex>>>>()
-        .expect("ChunkIndex context missing");
-    #[cfg(feature = "standalone")]
-    let classifier_signal = use_context::<
-        RwSignal<Option<std::sync::Arc<code_rag_engine::intent::IntentClassifier>>>,
-    >()
-    .expect("IntentClassifier context missing");
-    #[cfg(feature = "standalone")]
-    let auth_signal = use_context::<RwSignal<Option<crate::auth::AuthMethod>>>()
-        .expect("AuthMethod context missing");
+    let search_index = expect_context::<crate::SearchIndex>();
 
     // Stash api_base in a Copy handle so `on_submit` stays Copy in both
     // standalone and non-standalone builds (the latter would otherwise
@@ -62,65 +47,53 @@ pub fn ChatView(#[allow(unused_variables)] api_base: String) -> impl IntoView {
     #[cfg(not(feature = "standalone"))]
     let api_base_submit = StoredValue::new(api_base.clone());
 
-    let on_submit = move || {
-        let query = input.get().trim().to_string();
-        if query.is_empty() || loading.get() {
+    let submit = move |request: crate::ChatInput| {
+        if request.query.is_empty() || loading.get() {
             return;
         }
 
         set_input.set(String::new());
         set_loading.set(true);
-        set_messages.update(|msgs| msgs.push(ChatMessage::User(query.clone())));
-
-        #[cfg(feature = "standalone")]
-        {
-            let _index = index_signal;
-            let _classifier = classifier_signal;
-            let _auth = auth_signal;
-            // Take (and clear) the one-shot anchor queued by a topology click.
-            let anchor = pending_anchor.get_value();
-            pending_anchor.set_value(None);
-            spawn_local(async move {
-                // Yield so the browser paints "Thinking" before sync retrieval blocks the event loop.
-                gloo_timers::future::TimeoutFuture::new(0).await;
-                let result =
-                    standalone_chat(&query, anchor.as_deref(), _index, _classifier, _auth).await;
-                match result {
-                    Ok(response) => {
-                        set_messages.update(|msgs| {
-                            msgs.push(ChatMessage::Assistant(AssistantMessage { response }));
-                        });
-                    }
-                    Err(e) => {
-                        set_messages.update(|msgs| msgs.push(ChatMessage::Error(e)));
-                    }
-                }
-                set_loading.set(false);
-                scroll_to_bottom();
-            });
-        }
-
+        set_messages.update(|msgs| msgs.push(ChatMessage::User(request.query.clone())));
         #[cfg(not(feature = "standalone"))]
-        {
-            let base = api_base_submit.get_value();
-            spawn_local(async move {
-                // Yield so the browser paints "Thinking" before the fetch starts.
-                gloo_timers::future::TimeoutFuture::new(0).await;
-                match api::send_chat(&base, &query).await {
-                    Ok(response) => {
-                        set_messages.update(|msgs| {
-                            msgs.push(ChatMessage::Assistant(AssistantMessage { response }));
-                        });
-                    }
-                    Err(e) => {
-                        set_messages.update(|msgs| msgs.push(ChatMessage::Error(e)));
-                    }
+        let base = api_base_submit.get_value();
+
+        spawn_local(async move {
+            // Paint the submitted question before retrieval or model initialization.
+            gloo_timers::future::TimeoutFuture::new(0).await;
+            #[cfg(feature = "standalone")]
+            let prepared = async {
+                let (index, classifier) = search_index.await?;
+                let embedding = crate::embedder::embed_query(&request.query).await?;
+                crate::standalone_api::prepare_chat(&request, &embedding, &index, &classifier).await
+            }
+            .await;
+            #[cfg(not(feature = "standalone"))]
+            let prepared = api::prepare_chat(&base, &request.query).await;
+
+            let message = match prepared {
+                Ok(prepared) => {
+                    set_pending_sources.set(Some(prepared.sources.clone()));
+                    let answer = crate::generator::generate(&prepared.prompt).await.unwrap_or_else(|e| {
+                        format!("Local generation failed: {e}\n\nYou can still inspect the retrieved sources.")
+                    });
+                    ChatMessage::Assistant(AssistantMessage {
+                        response: ChatResponse {
+                            answer,
+                            sources: prepared.sources,
+                            intent: prepared.intent,
+                        },
+                    })
                 }
-                set_loading.set(false);
-                scroll_to_bottom();
-            });
-        }
+                Err(e) => ChatMessage::Error(e),
+            };
+            set_messages.update(|msgs| msgs.push(message));
+            set_pending_sources.set(None);
+            set_loading.set(false);
+            scroll_to_bottom();
+        });
     };
+    let on_submit = move || submit(crate::ChatInput::typed(&input.get()));
 
     // R5: submit queries queued by the topology view (click-a-node). Waits out
     // an in-flight query — the effect re-runs when `loading` flips false.
@@ -135,9 +108,7 @@ pub fn ChatView(#[allow(unused_variables)] api_base: String) -> impl IntoView {
                 return;
             };
             pending.0.set(None);
-            pending_anchor.set_value(chat.anchor_chunk_id);
-            set_input.set(chat.query);
-            on_submit();
+            submit(chat);
         });
     }
 
@@ -227,8 +198,15 @@ pub fn ChatView(#[allow(unused_variables)] api_base: String) -> impl IntoView {
                     <div class="message assistant">
                         <span class="message-label">"Assistant"</span>
                         <div class="message-bubble">
-                            <span class="loading-dots">"Thinking"</span>
+                            <span class="loading-dots">
+                                {move || if pending_sources.with(Option::is_some) {
+                                    "Preparing answer"
+                                } else {
+                                    "Finding sources"
+                                }}
+                            </span>
                         </div>
+                        {move || pending_sources.get().map(|sources| view! { <SourcesPanel sources=sources /> })}
                     </div>
                 </Show>
             </Show>
@@ -265,51 +243,57 @@ pub fn ChatView(#[allow(unused_variables)] api_base: String) -> impl IntoView {
     }
 }
 
-#[cfg(feature = "standalone")]
-async fn standalone_chat(
-    query: &str,
-    anchor_chunk_id: Option<&str>,
-    index_signal: RwSignal<Option<std::sync::Arc<crate::data::ChunkIndex>>>,
-    classifier_signal: RwSignal<Option<std::sync::Arc<code_rag_engine::intent::IntentClassifier>>>,
-    auth_signal: RwSignal<Option<crate::auth::AuthMethod>>,
-) -> Result<ChatResponse, String> {
-    let embedding = crate::embedder::embed_query(query).await?;
-
-    let index = index_signal.get_untracked().ok_or("Index not loaded")?;
-    let classifier = classifier_signal
-        .get_untracked()
-        .ok_or("Classifier not loaded")?;
-
-    match auth_signal.get_untracked() {
-        Some(ref a) if a.is_valid() => {
-            crate::standalone_api::send_chat_standalone(
-                query,
-                anchor_chunk_id,
-                &embedding,
-                &index,
-                &classifier,
-                a,
-            )
-            .await
+fn md_to_html(md: &str) -> String {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    // Resolve relative destinations the way a browser does before checking their
+    // scheme. Keep Markdown link text and image labels even if the URL is unsafe.
+    let base = url::Url::parse("https://example.invalid/").unwrap();
+    let mut visible_link = false;
+    let parser = pulldown_cmark::Parser::new_ext(md, pulldown_cmark::Options::ENABLE_TABLES);
+    let safe_events = parser.filter_map(|event| match event {
+        Event::Html(text) | Event::InlineHtml(text) => Some(Event::Text(text)),
+        Event::Start(Tag::Link { ref dest_url, .. }) => {
+            visible_link = base
+                .join(dest_url)
+                .is_ok_and(|url| matches!(url.scheme(), "https" | "http"));
+            visible_link.then_some(event)
         }
-        _ => {
-            crate::standalone_api::send_chat_rag_only(
-                query,
-                anchor_chunk_id,
-                &embedding,
-                &index,
-                &classifier,
-            )
-            .await
-        }
-    }
+        Event::End(TagEnd::Link) => visible_link.then_some(event),
+        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+        other => Some(other),
+    });
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, safe_events);
+    html
 }
 
-fn md_to_html(md: &str) -> String {
-    let parser = pulldown_cmark::Parser::new(md);
-    let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, parser);
-    html
+#[cfg(test)]
+mod tests {
+    use super::md_to_html;
+
+    #[test]
+    fn answer_tables_render_with_literal_html_in_cells() {
+        let html = md_to_html("| Arm | Detail |\n| --- | --- |\n| **body** | <b>baseline</b> |");
+        assert!(html.contains("<table>") && html.contains("<th>Arm</th>"));
+        assert!(html.contains("<td><strong>body</strong></td>"));
+        assert!(html.contains("<td>&lt;b&gt;baseline&lt;/b&gt;</td>"));
+    }
+
+    #[test]
+    fn answers_preserve_markdown_and_render_untrusted_markup_as_text() {
+        let html = md_to_html(
+            "**source** <img src=x> [detail](javascript:alert) ![figure](https://example.com/i)",
+        );
+        assert!(html.contains("<strong>source</strong>"));
+        assert!(html.contains("&lt;img"));
+        assert!(html.contains("detail") && html.contains("figure"));
+        assert!(!html.contains("href=") && !html.contains("<img"));
+        assert!(
+            md_to_html("[docs](../README.md) [site](https://example.com)")
+                .contains("href=\"../README.md\"")
+        );
+        assert!(md_to_html("[site](https://example.com)").contains("href=\"https://example.com\""));
+    }
 }
 
 fn scroll_to_bottom() {

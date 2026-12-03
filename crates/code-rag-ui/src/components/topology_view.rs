@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::viz_data::{self, VizFetchError, VizMeta, VizNodeClick};
-use crate::{ActiveTab, PendingChat, PendingQuery, SelectedProject, graph_bridge};
+use crate::{ActiveTab, ChatInput, GraphAnchor, PendingQuery, SelectedProject, graph_bridge};
 
 /// Fixed palette slots; community ids past the last slot render as "Other".
 /// Never wraps — two communities must never share a hue (an honest legend).
@@ -42,28 +42,65 @@ fn community_color(id: u32) -> String {
 /// chunks). Naming the project disambiguates generic identifiers (`Player`
 /// exists in several projects) for both the reranker and the LLM; the exact
 /// clicked chunk additionally rides along as the retrieval anchor.
-fn node_query(node: &VizNodeClick) -> String {
+fn node_query(project: &str, node: VizNodeClick) -> ChatInput {
     let name = if node.label.is_empty() {
         node.id.as_str()
     } else {
         node.label.as_str()
     };
-    // File paths are project-prefixed (`7_wonders/elements.py`).
-    let project = node.file.split('/').next().unwrap_or("");
-    if node.kind == "file" {
-        if project.is_empty() {
-            format!("What is the role of `{name}` in the architecture of this project?")
-        } else {
-            format!("What is the role of `{name}` in the architecture of the `{project}` project?")
-        }
+    // Single-repo indexes use paths such as src/lib.rs; workspace indexes can use
+    // project/src/lib.rs. The artifact identifies the project in either layout.
+    let basename = node.file.rsplit('/').next().unwrap_or_default();
+    let query = if node.kind == "file" {
+        let file = if basename.is_empty() { name } else { basename };
+        format!("What is the role of `{file}` in the architecture of the `{project}` project?")
+    } else if basename.is_empty() {
+        format!("What does `{name}` in the `{project}` project do and what depends on it?")
     } else {
-        let basename = node.file.rsplit('/').next().unwrap_or(&node.file);
-        if basename.is_empty() || project.is_empty() {
-            format!("What does `{name}` do and what depends on it?")
-        } else {
-            format!(
-                "What does `{name}` in `{basename}` (`{project}` project) do and what depends on it?"
-            )
+        format!(
+            "What does `{name}` in `{basename}` (`{project}` project) do and what depends on it?"
+        )
+    };
+    ChatInput {
+        query,
+        anchor: Some(GraphAnchor {
+            project: project.to_owned(),
+            chunk_id: node.id,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_uses_artifact_project_and_leaves_parent_directories_out_of_the_query() {
+        for (path, basename) in [
+            ("src/lib.rs", "lib.rs"),
+            ("invoice-parse/src/lib.rs", "lib.rs"),
+            ("main.py", "main.py"),
+        ] {
+            let node = VizNodeClick {
+                id: "clicked-file".into(),
+                label: "module".into(),
+                file: path.into(),
+                kind: "file".into(),
+                community: None,
+                degree: 2.0,
+            };
+            let request = node_query("invoice-parse", node);
+            assert_eq!(
+                request.query,
+                format!(
+                    "What is the role of `{basename}` in the architecture of the `invoice-parse` project?"
+                )
+            );
+            let anchor = request.anchor.unwrap();
+            assert_eq!(
+                (anchor.project.as_str(), anchor.chunk_id.as_str()),
+                ("invoice-parse", "clicked-file")
+            );
         }
     }
 }
@@ -104,7 +141,11 @@ pub fn TopologyView() -> impl IntoView {
         state.set(VizState::Loading);
         meta.set(None);
         spawn_local(async move {
-            match viz_data::fetch_viz(&project).await {
+            let response = viz_data::fetch_viz(&project).await;
+            if selected.get_untracked().as_ref() != Some(&project) {
+                return;
+            }
+            match response {
                 Ok((json, m)) => {
                     cache.update_value(|c| {
                         c.insert(project.clone(), (json, m.clone()));
@@ -134,14 +175,11 @@ pub fn TopologyView() -> impl IntoView {
             return;
         };
 
+        graph_bridge::destroy();
+        let graph_project = project.clone();
         let closure = Closure::wrap(Box::new(move |node_json: String| {
             if let Ok(node) = serde_json::from_str::<VizNodeClick>(&node_json) {
-                pending.0.set(Some(PendingChat {
-                    query: node_query(&node),
-                    // The clicked chunk itself — guaranteed into the context,
-                    // no identifier-resolution lottery.
-                    anchor_chunk_id: Some(node.id.clone()),
-                }));
+                pending.0.set(Some(node_query(&graph_project, node)));
                 tab.set(ActiveTab::Chat);
             }
         }) as Box<dyn Fn(String)>);
@@ -155,7 +193,12 @@ pub fn TopologyView() -> impl IntoView {
             // Yield once so the just-unhidden canvas has real layout size
             // before graph.js measures it.
             gloo_timers::future::TimeoutFuture::new(0).await;
-            if let Err(e) = graph_bridge::init(&canvas, &json, &callback).await {
+            if selected.get_untracked().as_ref() != Some(&project) {
+                return;
+            }
+            if let Err(e) = graph_bridge::init(&canvas, &json, &callback).await
+                && selected.get_untracked().as_ref() == Some(&project)
+            {
                 state.set(VizState::Error(e));
             }
         });

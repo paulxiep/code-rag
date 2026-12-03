@@ -2,7 +2,7 @@
 
 Test it by asking questions about my portfolio at [paulxie.com/demos/code-rag/](https://paulxie.com/demos/code-rag/)
 
-A RAG chatbot that answers questions about code repositories. Ingests all sibling project directories, parses Rust, Python, TypeScript, and Go codebases with tree-sitter, extracts docstrings and a persistent AST call graph, generates embeddings, and responds via Google Gemini. Intent classification routes queries to optimized retrieval strategies — including graph augmentation for relationship queries and per-comparator decomposition for comparison queries. Retrieval traces surface all sources with relevance scores — the system shows its work.
+A RAG chatbot that answers questions about code repositories. Ingests all sibling project directories, parses Rust, Python, TypeScript, and Go codebases with tree-sitter, extracts docstrings and a persistent AST call graph, generates embeddings, and generates answers with Liquid LFM3-1.7B on the visitor’s device. Intent classification routes queries to optimized retrieval strategies — including graph augmentation for relationship queries and per-comparator decomposition for comparison queries. Retrieval traces surface all sources with relevance scores — the system shows its work.
 
 - [Executive Summary](docs/executive_summary.md)
 - [Technical Summary](docs/technical_summary.md)
@@ -37,6 +37,16 @@ Ingestion walks all sibling directories — each becomes a separate project. The
 
 1. `docker-compose -f docker-compose-ingest.yaml up`
 2. `docker-compose up`
+
+Both the native-server UI and GitHub Pages display the site before loading Liquid LFM3-1.7B in a worker. They accept questions during loading and show retrieved sources while the answer is pending. Liquid’s browser adapter needs WebGPU with `shader-f16` and downloads about 1.43 GB on first use. The browser caches the verified assets. The server-backed UI retrieves prompts and sources through `POST /chat/prepare`.
+
+Headless `POST /chat` runs Liquid’s CPU Q4 export through Node.js. The chat image includes the dependencies. For a source checkout with Node.js 22 or newer, run `npm ci --prefix native-generation --ignore-scripts`. Set `LOCAL_MODEL_CACHE_DIR` to choose where to store native weights.
+
+The local UI, GitHub Pages and headless route share the answer provider selected in `crates/code-rag-ui/public/liquid/model.mjs`. Changing the provider there and rebuilding updates all three. The MCP tools only retrieve evidence.
+
+The `legacy-gemini` Cargo feature exposes the previous native adapter and browser Google sign-in components for integrations that call them explicitly. The shipped app uses local inference.
+
+The Liquid browser trial used the eight built-in questions and the published portfolio index. [Read the stock answers and source checks](data/reports/liquid_pages_stock_questions.md).
 
 To clean, run `sh clean_docker.sh`.
 
@@ -97,7 +107,7 @@ To clean, run `sh clean_docker.sh`.
 ## Tech Stack
 
 - **Backend**: Rust + Axum
-- **LLM**: Google Gemini (via rig-core)
+- **LLM**: Liquid LFM3-1.7B (browser WebGPU or native CPU)
 - **Vector DB**: LanceDB
 - **Embeddings**: FastEmbed
 - **Frontend**: Leptos (Rust WASM, CSR)
@@ -165,7 +175,7 @@ See [caravan.yaml](caravan.yaml) for the full seam declarations and four mix-and
 | `code-raptor` | Topology engine (Track R) — derives architectural structure from persisted relation edges |
 | `code-rag-engine` | Shared algorithms — intent, context, scoring (pure, no I/O) |
 | `code-rag-store` | Storage seams + LanceDB-backed impls; fastembed Embedder + Reranker |
-| `code-rag-llm` | LLM-provider seam impls (rig-core-backed Gemini today; extracted at M5 so synthetic Caravan peer services can build against the impl) |
+| `code-rag-llm` | Native answer provider adapter for the HTTP API and Caravan peers |
 | `code-rag-core` | Chat-side core shared between the chat binary and the MCP server — `AppState`, `retrieve()`, `EngineError`, `SourceInfo`. Extracted at M5 to break `code-rag-mcp`'s transitive dep on `code-rag-chat` |
 | `code-rag-types` | Shared types — no logic |
 | `code-rag-chat` | HTTP routing + Askama templates + binary main (2 binaries: chat server + harness). Core logic moved to `code-rag-core` |
@@ -218,12 +228,12 @@ See [project-vision.md](project-vision.md) and [development_plan.md](development
 
 - **Language:** `Rust`
 - **Architecture & Patterns:** `Layered Architecture (API/Store/Ingestion)` · `Trait-Based Abstraction (LanguageHandler)` · `Registry Pattern (OnceLock)` · `Three-Layer Pipeline (Parse→Reconcile→Orchestrate)` · `Router Pattern` · `Handler Pattern` · `Shared State (Arc)` · `Repository Pattern` · `DTO Pattern` · `Modular Design` · `Pipeline Pattern (Ingest→Embed→Store)` · `Visitor Pattern (WalkDir)` · `Error Propagation (thiserror)` · `Ephemeral Side-Channel Pattern` · `Declarative Routing Table` · `Scored Search API` · `ScoredChunk<T> (Generic Wrapper)` · `Retrieval Traces` · `Multi-Binary Crate (lib.rs extraction)` · `FlatChunk Centralization`
-- **LLM & RAG:** `RAG (Retrieval-Augmented Generation)` · `Graph RAG` · `Call Graph Augmentation` · `Graph-Augmented Retrieval` · `SOTA Routing (Reranker Bypass)` · `Soft Reserve` · `Comparison Query Decomposition` · `Per-Comparator RRF Fusion` · `Sub-Query Expansion` · `Vote-Based Project Filter` · `Max-of-Natural Rescoring` · `LLM Integration` · `Google Gemini API` · `rig-core` · `Semantic Search` · `Chatbot` · `Intent Classification (Cosine Similarity)` · `Prototype Query Embeddings` · `k-NN Prototype Voting` · `Keyword Pre-Filter (adversarial-guarded)` · `Intent-Aware Retrieval` · `Per-Intent Gating (ArmPolicy)` · `Two-Stage Retrieval` · `Cross-Encoder Reranking` · `Hybrid Search (BM25 + Dense)` · `RRF Fusion` · `Dual-Vector Schema` · `Declaration Signatures` · `searchable_text (IR field boosting)` · `camelCase Splitting (index-time)` · `Cross-Type Source Ranking` · `Distance-to-Relevance Scoring` · `Retrieval Transparency`
+- **LLM & RAG:** `RAG (Retrieval-Augmented Generation)` · `Graph RAG` · `Call Graph Augmentation` · `Graph-Augmented Retrieval` · `SOTA Routing (Reranker Bypass)` · `Soft Reserve` · `Comparison Query Decomposition` · `Per-Comparator RRF Fusion` · `Sub-Query Expansion` · `Vote-Based Project Filter` · `Max-of-Natural Rescoring` · `LLM Integration` · `Liquid LFM3-1.7B` · `Semantic Search` · `Chatbot` · `Intent Classification (Cosine Similarity)` · `Prototype Query Embeddings` · `k-NN Prototype Voting` · `Keyword Pre-Filter (adversarial-guarded)` · `Intent-Aware Retrieval` · `Per-Intent Gating (ArmPolicy)` · `Two-Stage Retrieval` · `Cross-Encoder Reranking` · `Hybrid Search (BM25 + Dense)` · `RRF Fusion` · `Dual-Vector Schema` · `Declaration Signatures` · `searchable_text (IR field boosting)` · `camelCase Splitting (index-time)` · `Cross-Type Source Ranking` · `Distance-to-Relevance Scoring` · `Retrieval Transparency`
 - **Quality & Evaluation:** `Recall@K` · `MRR (Mean Reciprocal Rank)` · `Intent Accuracy` · `Latency Percentiles (p50/p95)` · `Dual-Run Evaluation (Classifier vs Ground-Truth)` · `Per-Intent Breakdown` · `Declarative Test Dataset` · `Substring File Matching` · `Dataset Freeze Policy` · `Baseline Regression Tracking` · `Space Search (per-intent ArmPolicy sweep)` · `Adversarial Test Cases` · `Held-out Classifier Eval`
 - **Vector Database:** `LanceDB` · `LanceDB FTS` · `Scalar-Only LanceDB Table (call_edges)` · `BM25` · `FastEmbed` · `BGE Embeddings` · `ms-marco-MiniLM-L-6-v2 (ONNX)`
 - **Code Analysis:** `Tree-sitter` · `AST Parsing` · `Code Chunking` · `Docstring Extraction` · `JSDoc Parsing` · `Multi-Language (Rust, Python, TypeScript, Go)` · `Incremental Ingestion (SHA256)` · `Call Graph Extraction (AST-based)` · `Function Call Detection (Direct + Method)` · `Call Edge Resolution (3-tier)` · `Import-Based Symbol Resolution` · `Scoped Identifier Extraction` · `Test Code Exclusion (cfg(test) AST walk)`
 - **Graph & Topology (Track R):** `Community Detection (Louvain)` · `Modularity Maximization` · `Cohesion Scoring` · `Edge Betweenness (Brandes)` · `Tarjan SCC` · `Dependency Cycle Detection` · `Emergent Architecture` · `Architecture Drift (Emergent vs Folder)` · `Typed Relation Edges` · `Degree Centrality` · `GraphML Export` · `Mermaid Call-Flow` · `Force-Directed Layout (d3-force)` · `Deterministic Graph Algorithms`
 - **Web Framework:** `Axum` · `Leptos (WASM CSR)` · `Tower HTTP` · `CORS`
 - **Async & Runtime:** `Tokio Runtime` · `Async Programming`
-- **DevOps:** `Docker` · `Docker Compose` · `GitHub Pages (WASM)` · `Google OAuth2 (GIS)`
+- **DevOps:** `Docker` · `Docker Compose` · `GitHub Pages (WASM)`
 - **Rust Ecosystem:** `tracing` · `Error Handling (anyhow/thiserror)` · `Serde` · `clap (CLI)` · `chrono`

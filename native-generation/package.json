@@ -1,0 +1,9 @@
+{
+  "name": "portfolio-local-generation",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@huggingface/tokenizers": "0.2.0",
+    "onnxruntime-node": "1.31.1"
+  }
+}
