@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -21,6 +22,18 @@ def git_paths(checkout):
             target = directories if metadata.split()[1] == b"tree" else files
             target.add(path.decode("utf-8"))
     return files, directories
+
+
+def source_revision(checkout):
+    """Record the tree that produced the evidence, including umbrella projects."""
+    remote = subprocess.check_output(
+        ["git", "-C", checkout, "config", "--get", "remote.origin.url"], text=True
+    ).strip().removesuffix(".git")
+    match = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)", remote, re.ASCII)
+    if not match:
+        raise ValueError(f"Expected a public GitHub HTTPS clone in {checkout}")
+    commit = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip()
+    return {"repository": match[1], "commit": commit}
 
 
 def verify(index, graphs, checkouts):
@@ -94,3 +107,11 @@ if __name__ == "__main__":
             raise ValueError(f"Unexpected or duplicate graph artifact: {artifact}")
         graphs[project] = graph
     print(verify(index, graphs, checkouts))
+    revisions = {repo: source_revision(args.checkout_dir / repo) for repo in checkouts}
+    sources = {
+        project: revisions[project if project in names else "portfolio"]
+        for project in index["projects"]
+    }
+    (args.static_dir / "source-revisions.json").write_text(
+        json.dumps(sources, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )

@@ -41,6 +41,8 @@ pub struct SourceInfo {
     #[allow(dead_code)]
     pub relevance: f32,
     pub relevance_pct: u8,
+    #[serde(default)]
+    pub exact: bool,
     pub line: usize,
 }
 

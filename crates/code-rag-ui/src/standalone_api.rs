@@ -1,6 +1,6 @@
 //! Standalone API — runs engine in-browser instead of calling /chat endpoint.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use code_rag_engine::comparison::fuse_comparator_lists;
 use code_rag_engine::config::{RerankConfig, fetch_limits};
@@ -42,22 +42,36 @@ pub async fn prepare_chat(
     index: &ChunkIndex,
     classifier: &IntentClassifier,
 ) -> Result<PreparedChat, String> {
-    let result = run_retrieval(&request.query, query_embedding, index, classifier).await;
-    Ok(prepare_answer(request, result, index))
-}
-
-fn prepare_answer(
-    request: &crate::ChatInput,
-    mut result: RetrievalResult,
-    index: &ChunkIndex,
-) -> PreparedChat {
+    let mut result = run_retrieval(&request.query, query_embedding, index, classifier).await;
     if let Some(anchor) = &request.anchor {
         anchor_chunk(&mut result, index, anchor);
     }
-    let ctx = context::build_context(&result);
-    let prompt = context::build_prompt(&request.query, &ctx);
+    Ok(prepare_answer(request, result))
+}
 
-    let sources = build_source_list(&result);
+// Grounding only sees what retrieval returned, including any explicitly clicked graph node.
+fn prepare_answer(request: &crate::ChatInput, mut result: RetrievalResult) -> PreparedChat {
+    let anchor = request
+        .anchor
+        .as_ref()
+        .map(|a| (a.project.as_str(), a.chunk_id.as_str()));
+    let packed = context::pack_answer_context(&request.query, &mut result, anchor);
+    let prompt = context::build_prompt(&request.query, &packed.text);
+    let mut sources = build_source_list(&result, &packed.exact_keys);
+    sources.retain(|s| {
+        packed
+            .source_keys
+            .contains(&(s.project.clone(), s.chunk_id.clone()))
+    });
+    if let Some((project, chunk_id)) = anchor
+        && let Some(i) = sources
+            .iter()
+            .position(|s| s.project == project && s.chunk_id == chunk_id)
+    {
+        let mut clicked = sources.remove(i);
+        clicked.exact = true;
+        sources.insert(0, clicked);
+    }
     let intent_str = format_intent(result.intent);
 
     PreparedChat {
@@ -614,9 +628,13 @@ fn format_intent(intent: QueryIntent) -> String {
         .to_string()
 }
 
-fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
+fn build_source_list(
+    result: &RetrievalResult,
+    exact_keys: &HashSet<(String, String)>,
+) -> Vec<SourceInfo> {
     let mut sources: Vec<SourceInfo> = Vec::new();
     sources.extend(result.code_chunks.iter().map(|s| SourceInfo {
+        exact: false,
         chunk_type: "code".into(),
         chunk_id: s.chunk.chunk_id.clone(),
         path: s.chunk.file_path.clone(),
@@ -627,6 +645,7 @@ fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
         line: s.chunk.start_line,
     }));
     sources.extend(result.readme_chunks.iter().map(|s| SourceInfo {
+        exact: false,
         chunk_type: "readme".into(),
         chunk_id: s.chunk.chunk_id.clone(),
         path: s.chunk.file_path.clone(),
@@ -637,6 +656,7 @@ fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
         line: 0,
     }));
     sources.extend(result.crate_chunks.iter().map(|s| SourceInfo {
+        exact: false,
         chunk_type: "crate".into(),
         chunk_id: s.chunk.chunk_id.clone(),
         path: s.chunk.crate_path.clone(),
@@ -647,6 +667,7 @@ fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
         line: 0,
     }));
     sources.extend(result.module_doc_chunks.iter().map(|s| SourceInfo {
+        exact: false,
         chunk_type: "module_doc".into(),
         chunk_id: s.chunk.chunk_id.clone(),
         path: s.chunk.file_path.clone(),
@@ -657,6 +678,7 @@ fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
         line: 0,
     }));
     sources.extend(result.folder_chunks.iter().map(|s| SourceInfo {
+        exact: false,
         chunk_type: "folder".into(),
         chunk_id: s.chunk.chunk_id.clone(),
         path: s.chunk.folder_path.clone(),
@@ -668,6 +690,7 @@ fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
         line: 0,
     }));
     sources.extend(result.file_chunks.iter().map(|s| SourceInfo {
+        exact: false,
         chunk_type: "file".into(),
         chunk_id: s.chunk.chunk_id.clone(),
         path: s.chunk.file_path.clone(),
@@ -678,6 +701,7 @@ fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
         line: 0,
     }));
     sources.extend(result.cluster_chunks.iter().map(|s| SourceInfo {
+        exact: false,
         chunk_type: "cluster".into(),
         chunk_id: s.chunk.chunk_id.clone(),
         path: s.chunk.path.clone(),
@@ -694,6 +718,10 @@ fn build_source_list(result: &RetrievalResult) -> Vec<SourceInfo> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    for source in &mut sources {
+        source.exact = exact_keys.contains(&(source.project.clone(), source.chunk_id.clone()));
+    }
+    sources.sort_by_key(|s| !s.exact);
     sources
 }
 
@@ -708,6 +736,48 @@ fn basename(path: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn grounding_cannot_resurrect_a_source_outside_retrieval() {
+        let chunk = |project: &str, symbol: &str, vector: f32| {
+            json!({
+                "project_name": project, "file_path": format!("{project}/items.py"),
+                "chunk_id": symbol, "identifier": symbol, "node_type": "class_definition",
+                "language": "python", "code_content": format!("class {symbol}: pass"),
+                "start_line": 3, "docstring": null, "content_hash": "", "embedding_model_version": "",
+                "embedding": [vector]
+            })
+        };
+        let index: ChunkIndex = serde_json::from_value(json!({
+            "code_chunks": [chunk("game", "Item", 1.0), chunk("game", "HiddenItem", 2.0), chunk("other", "Item", 0.0)],
+            "readme_chunks": [], "crate_chunks": [], "module_doc_chunks": [],
+            "intent_prototypes": {}, "projects": ["game","other"]
+        }))
+        .unwrap();
+        let request = crate::ChatInput::typed("Explain the Item and HiddenItem classes in game");
+        let result = RetrievalResult {
+            code_chunks: [0, 2]
+                .into_iter()
+                .map(|i| ScoredChunk {
+                    chunk: index.code_chunks[i].chunk.clone(),
+                    score: 0.75,
+                })
+                .collect(),
+            readme_chunks: vec![],
+            crate_chunks: vec![],
+            module_doc_chunks: vec![],
+            folder_chunks: vec![],
+            cluster_chunks: vec![],
+            file_chunks: vec![],
+            intent: QueryIntent::Implementation,
+        };
+        let prepared = prepare_answer(&request, result);
+        assert!(!prepared.prompt.contains("class HiddenItem: pass"));
+        assert!(prepared.prompt.contains("class Item: pass"));
+        assert_eq!(prepared.sources.len(), 1);
+        assert_eq!(prepared.sources[0].path, "game/items.py");
+        assert!(prepared.sources[0].exact);
+    }
 
     #[test]
     fn graph_file_anchor_is_exact_and_cannot_change_the_next_typed_retrieval() {
@@ -743,7 +813,6 @@ mod tests {
             prepare_answer(
                 &crate::ChatInput::typed("What does the library do?"),
                 retrieved(),
-                &index,
             )
         };
         let before = manual();
@@ -754,7 +823,9 @@ mod tests {
                 chunk_id: "same-file".into(),
             }),
         };
-        let clicked = prepare_answer(&click, retrieved(), &index);
+        let mut click_result = retrieved();
+        anchor_chunk(&mut click_result, &index, click.anchor.as_ref().unwrap());
+        let clicked = prepare_answer(&click, click_result);
         let source = &clicked.sources[0];
         assert_eq!(
             (

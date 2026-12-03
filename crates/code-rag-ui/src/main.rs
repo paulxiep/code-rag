@@ -17,6 +17,8 @@ mod reranker;
 #[cfg(feature = "standalone")]
 mod search;
 #[cfg(feature = "standalone")]
+mod source_links;
+#[cfg(feature = "standalone")]
 mod standalone_api;
 #[cfg(feature = "standalone")]
 mod text_search;
@@ -154,6 +156,15 @@ fn backend_app() -> impl IntoView {
 fn standalone_app() -> impl IntoView {
     use components::TopologyView;
     use std::sync::Arc;
+
+    // Source links are optional for older exports and local standalone indexes.
+    let (source_revisions, set_source_revisions) = signal(source_links::SourceRevisions::default());
+    provide_context(source_revisions);
+    spawn_local(async move {
+        if let Some(revisions) = source_links::SourceRevisions::load().await {
+            set_source_revisions.set(revisions);
+        }
+    });
 
     // R5: active tab + the topology→chat pending-query channel.
     let tab: RwSignal<ActiveTab> = RwSignal::new(ActiveTab::Chat);

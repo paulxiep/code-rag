@@ -13,6 +13,7 @@ pub mod file;
 pub mod folder;
 pub mod fusion;
 pub mod graph;
+mod grounding;
 pub mod intent;
 pub mod mermaid;
 pub mod retriever;

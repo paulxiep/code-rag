@@ -1,7 +1,8 @@
 use axum::{Json, extract::State};
+use code_rag_core::dto::build_packed_sources;
 use std::sync::Arc;
 
-use super::dto::{self, *};
+use super::dto::*;
 use super::error::ApiError;
 use super::state::AppState;
 use crate::engine::{LlmClient, context, intent, retriever};
@@ -59,7 +60,7 @@ pub async fn prepare_chat(
     };
     let retrieval_config = intent::route(intent, &state.config.routing);
 
-    let result = retriever::retrieve(
+    let mut result = retriever::retrieve(
         retriever::QueryContext {
             query,
             embedding: &query_embedding,
@@ -73,12 +74,9 @@ pub async fn prepare_chat(
     )
     .await?;
 
-    // Build context (pure function)
-    let context = context::build_context(&result);
-    let prompt = context::build_prompt(query, &context);
-
-    // Build response
-    let sources = dto::build_sources(&result);
+    let packed = context::pack_answer_context(query, &mut result, None);
+    let prompt = context::build_prompt(query, &packed.text);
+    let sources = build_packed_sources(&result, &packed);
     let intent = result.intent;
 
     Ok(Json(PreparedChat {

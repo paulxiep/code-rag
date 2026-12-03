@@ -1,210 +1,540 @@
-use super::retriever::{RetrievalResult, ScoredChunk};
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use super::grounding::GroundingQuery;
+use super::intent::QueryIntent;
+use super::retriever::RetrievalResult;
+use super::text::{split_camel_case, tokenize};
 use code_rag_types::{
     ClusterChunk, CodeChunk, CrateChunk, FileChunk, FolderChunk, ModuleDocChunk, ReadmeChunk,
 };
 
-/// System prompt - instructs the LLM how to behave
-pub const SYSTEM_PROMPT: &str = r#"You are a helpful assistant answering questions about a developer's portfolio of coding projects.
+pub const SYSTEM_PROMPT: &str = "Answer in one or two short sentences. Use only the retrieved excerpts. Cite a displayed path or symbol. If the excerpts do not answer part of the question, say so. Stop after the answer.";
 
-Guidelines:
-- Use the provided code snippets and documentation to give accurate, specific answers
-- Reference project names, file paths, and function names when relevant
-- If the context doesn't contain enough information, say so honestly
-- Be concise but thorough
-- When explaining code, focus on what it does and why, not line-by-line narration"#;
-
-// Bound retrieved input before tokenization so a large file cannot consume the
-// local model's entire context. The question and system prompt are added later.
 const MAX_EVIDENCE_BYTES: usize = 12_000;
 
-/// Format retrieved chunks into context for the LLM
-pub fn build_context(result: &RetrievalResult) -> String {
-    let mut sections = Vec::new();
+#[derive(Debug, Default)]
+pub struct PackedContext {
+    pub text: String,
+    /// (project, chunk_id) pairs with a visible excerpt or inventory in the prompt.
+    pub source_keys: HashSet<(String, String)>,
+    /// Visible declaration/file matches and the explicit graph anchor.
+    pub exact_keys: HashSet<(String, String)>,
+}
 
-    // Crate overview (architecture-level context)
-    if !result.crate_chunks.is_empty() {
-        sections.push(format_crate_section(&result.crate_chunks));
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Code(&'a CodeChunk),
+    File(&'a FileChunk),
+    Crate(&'a CrateChunk),
+    Folder(&'a FolderChunk),
+    Cluster(&'a ClusterChunk),
+    Module(&'a ModuleDocChunk),
+    Readme(&'a ReadmeChunk),
+}
+
+impl<'a> Source<'a> {
+    fn key(self) -> (&'a str, &'a str) {
+        match self {
+            Self::Code(c) => (&c.project_name, &c.chunk_id),
+            Self::File(c) => (&c.project_name, &c.chunk_id),
+            Self::Crate(c) => (&c.project_name, &c.chunk_id),
+            Self::Folder(c) => (&c.project_name, &c.chunk_id),
+            Self::Cluster(c) => (&c.project_name, &c.chunk_id),
+            Self::Module(c) => (&c.project_name, &c.chunk_id),
+            Self::Readme(c) => (&c.project_name, &c.chunk_id),
+        }
     }
 
-    // A2: folder summaries — top-down hierarchical context just under
-    // crates, above module-doc/code. Empty when folder_limit=0 (A2 default).
-    if !result.folder_chunks.is_empty() {
-        sections.push(format_folder_section(&result.folder_chunks));
+    fn section(self) -> &'static str {
+        match self {
+            Self::Code(_) => "## Relevant Code",
+            Self::File(_) => "## Relevant Files",
+            Self::Crate(_) => "## Crate Structure",
+            Self::Folder(_) => "## Relevant Folders",
+            Self::Cluster(_) => "## Emergent Subsystems",
+            Self::Module(_) => "## Module Documentation",
+            Self::Readme(_) => "## Project Documentation",
+        }
     }
 
-    // R3: emergent-cluster summaries — subsystem granularity, between folder
-    // and file in the coarse→fine ordering. Empty when the cluster arm is
-    // gated off (cluster_limit=0, the R3 default), but whenever the arm
-    // retrieves, its summaries must reach the prompt like every other type.
-    if !result.cluster_chunks.is_empty() {
-        sections.push(format_cluster_section(&result.cluster_chunks));
-    }
-
-    // A4: file-level summaries — between folder and module_doc to preserve
-    // coarse→fine hierarchy ordering. Empty when file_limit=0.
-    if !result.file_chunks.is_empty() {
-        sections.push(format_file_section(&result.file_chunks));
-    }
-
-    // Module documentation (crate-level docs)
-    if !result.module_doc_chunks.is_empty() {
-        sections.push(format_module_doc_section(&result.module_doc_chunks));
-    }
-
-    // Code chunks
-    if !result.code_chunks.is_empty() {
-        sections.push(format_code_section(&result.code_chunks));
-    }
-
-    // README chunks
-    if !result.readme_chunks.is_empty() {
-        sections.push(format_readme_section(&result.readme_chunks));
-    }
-
-    if sections.is_empty() {
-        return "No relevant code or documentation found.".into();
-    }
-
-    // Preserve each retrieved evidence type. Short sections lend unused space
-    // to longer ones, without changing the ordering of any retrieval results.
-    let mut lengths: Vec<_> = sections.iter().map(String::len).collect();
-    lengths.sort_unstable();
-    let mut remaining = MAX_EVIDENCE_BYTES - 2 * (sections.len() - 1);
-    for (i, length) in lengths.into_iter().enumerate() {
-        let cap = remaining / (sections.len() - i);
-        if length > cap {
-            for section in &mut sections {
-                section.truncate(section.floor_char_boundary(cap));
+    fn render(self, terms: &[String], cap: usize) -> Option<String> {
+        if let Self::Code(c) = self {
+            let mut out = format!(
+                "### `{}` in {} ({}:{})\n```{}\n",
+                c.identifier, c.project_name, c.file_path, c.start_line, c.language
+            );
+            let room = cap.checked_sub(out.len() + "\n```".len())?;
+            let code = c.code_content.trim_end();
+            if code.trim().is_empty() || room < code.len().min(96) {
+                return None;
             }
+            out.push_str(&code_excerpt(code, c.start_line, room, terms, &c.language));
+            out.push_str("\n```");
+            if let Some(doc) = &c.docstring {
+                let label = "\n**Docs:** ";
+                let allowance = cap.saturating_sub(out.len() + label.len()).min(350);
+                if allowance >= doc.len().min(60) && !doc.trim().is_empty() {
+                    out.push_str(label);
+                    out.push_str(truncate(doc.trim(), allowance));
+                }
+            }
+            return Some(out);
+        }
+
+        let (heading, body): (String, Cow<'_, str>) = match self {
+            Self::File(c) => {
+                let exports = if c.exports.is_empty() {
+                    String::new()
+                } else {
+                    format!("Indexed exports: {}\n", c.exports.join(", "))
+                };
+                (
+                    format!("`{}` ({})", c.file_path, c.project_name),
+                    format!("{}{}", exports, truncate(&c.summary_text, cap)).into(),
+                )
+            }
+            Self::Crate(c) => (
+                format!("Crate `{}` ({})", c.crate_name, c.project_name),
+                format!(
+                    "**Description:** {}\n**Local dependencies:** {}",
+                    c.description
+                        .as_deref()
+                        .unwrap_or("No description available"),
+                    c.dependencies.join(", ")
+                )
+                .into(),
+            ),
+            Self::Folder(c) => (
+                format!("`{}` ({})", c.folder_path, c.project_name),
+                c.summary_text.as_str().into(),
+            ),
+            Self::Cluster(c) => (
+                format!("`{}` ({})", c.path, c.project_name),
+                c.summary_text.as_str().into(),
+            ),
+            Self::Module(c) => (
+                format!(
+                    "Module `{}` ({}, {})",
+                    c.module_name, c.project_name, c.file_path
+                ),
+                c.doc_content.as_str().into(),
+            ),
+            Self::Readme(c) => (
+                format!("{} ({})", c.project_name, c.file_path),
+                c.content.as_str().into(),
+            ),
+            Self::Code(_) => unreachable!(),
+        };
+        let mut out = format!("### {heading}\n");
+        let room = cap.checked_sub(out.len())?;
+        if body.trim().is_empty() || room < body.len().min(48) {
+            return None;
+        }
+        out.push_str(truncate(body.trim(), room));
+        Some(out)
+    }
+}
+
+/// Format context without a user query, for existing retrieval consumers.
+pub fn build_context(result: &RetrievalResult) -> String {
+    pack_context("", result, &GroundingQuery::default(), None).text
+}
+
+/// Prepare answer evidence from the completed retrieval, including any graph-selected row.
+pub fn pack_answer_context(
+    query: &str,
+    result: &mut RetrievalResult,
+    anchor: Option<(&str, &str)>,
+) -> PackedContext {
+    let plan = GroundingQuery::from_retrieved(query, result);
+    plan.scope_results(result);
+    pack_context(query, result, &plan, anchor)
+}
+
+fn pack_context(
+    query: &str,
+    result: &RetrievalResult,
+    plan: &GroundingQuery,
+    anchor: Option<(&str, &str)>,
+) -> PackedContext {
+    let terms = query_terms(query);
+    // Derive both priority matches and absence notes from this request's retrieved rows.
+    // External lookups or earlier answers cannot supply source text to the prompt.
+    let grounding = plan.ground_retrieved(result);
+    let exact: Vec<_> = grounding
+        .code
+        .iter()
+        .map(Source::Code)
+        .chain(grounding.files.iter().map(Source::File))
+        .collect();
+    let code: Vec<_> = result
+        .code_chunks
+        .iter()
+        .map(|s| Source::Code(&s.chunk))
+        .collect();
+    // Keep the coarse-to-fine overview order for architecture questions.
+    let docs: Vec<_> = result
+        .crate_chunks
+        .iter()
+        .map(|s| Source::Crate(&s.chunk))
+        .chain(
+            result
+                .folder_chunks
+                .iter()
+                .map(|s| Source::Folder(&s.chunk)),
+        )
+        .chain(
+            result
+                .cluster_chunks
+                .iter()
+                .map(|s| Source::Cluster(&s.chunk)),
+        )
+        .chain(result.file_chunks.iter().map(|s| Source::File(&s.chunk)))
+        .chain(
+            result
+                .module_doc_chunks
+                .iter()
+                .map(|s| Source::Module(&s.chunk)),
+        )
+        .chain(
+            result
+                .readme_chunks
+                .iter()
+                .map(|s| Source::Readme(&s.chunk)),
+        )
+        .collect();
+
+    let mut packed = PackedContext::default();
+    let mut seen = HashSet::new();
+    let mut section = "";
+    let mut append = |source: Source<'_>, cap: usize, limit: usize, packed: &mut PackedContext| {
+        let (project, id) = source.key();
+        let key = (project.to_owned(), id.to_owned());
+        if seen.contains(&key) {
+            return;
+        }
+        let next = source.section();
+        let prefix = if section == next {
+            "\n\n".to_string()
+        } else if packed.text.is_empty() {
+            format!("{next}\n\n")
+        } else {
+            format!("\n\n{next}\n\n")
+        };
+        let available = limit
+            .saturating_sub(packed.text.len() + prefix.len())
+            .min(cap);
+        if let Some(entry) = source.render(&terms, available) {
+            packed.text.push_str(&prefix);
+            packed.text.push_str(&entry);
+            section = next;
+            seen.insert(key);
+        }
+    };
+
+    for note in &grounding.notes {
+        if note.is_empty() || packed.text.len() + note.len() + 1 > 900 {
+            continue;
+        }
+        if !packed.text.is_empty() {
+            packed.text.push('\n');
+        }
+        packed.text.push_str(note);
+    }
+    if let Some(key) = anchor
+        && let Some(source) = code.iter().chain(&docs).find(|s| s.key() == key)
+    {
+        append(*source, 3400, MAX_EVIDENCE_BYTES, &mut packed);
+    }
+    for (index, source) in exact.iter().enumerate() {
+        // Reserve space for each exact declaration/file, including the second side of a comparison.
+        let cap =
+            MAX_EVIDENCE_BYTES.saturating_sub(packed.text.len() + 1500) / (exact.len() - index);
+        append(*source, cap.min(3200), MAX_EVIDENCE_BYTES, &mut packed);
+    }
+
+    // A file inventory says which names exist. Add their actual implementation if retrieved.
+    let matched_files: HashSet<_> = grounding
+        .files
+        .iter()
+        .map(|f| (&f.project_name, &f.file_path))
+        .collect();
+    for scored in &result.code_chunks {
+        let c = &scored.chunk;
+        if matched_files.contains(&(&c.project_name, &c.file_path)) {
+            append(Source::Code(c), 2300, MAX_EVIDENCE_BYTES, &mut packed);
+        }
+    }
+
+    let implementation = result.intent != QueryIntent::Overview
+        || !exact.is_empty()
+        || anchor.is_some()
+        || query.to_lowercase().starts_with("how ")
+        || query.to_lowercase().starts_with("why ");
+    if implementation {
+        let limit = if docs.is_empty() {
+            MAX_EVIDENCE_BYTES
+        } else {
+            MAX_EVIDENCE_BYTES - 1200
+        };
+        for source in &code {
+            append(*source, 2400, limit, &mut packed);
+        }
+    }
+    let doc_limit = if implementation || code.is_empty() {
+        MAX_EVIDENCE_BYTES
+    } else {
+        MAX_EVIDENCE_BYTES - 2400
+    };
+    for source in docs {
+        append(source, 850, doc_limit, &mut packed);
+    }
+    // Use any space left by short summaries for ranked code.
+    for source in code {
+        append(source, 2400, MAX_EVIDENCE_BYTES, &mut packed);
+    }
+    packed.exact_keys = exact
+        .iter()
+        .map(|s| s.key())
+        .chain(anchor)
+        .map(|(project, id)| (project.to_owned(), id.to_owned()))
+        .filter(|key| seen.contains(key))
+        .collect();
+    packed.source_keys = seen;
+    if packed.text.is_empty() {
+        packed.text = "No relevant code or documentation found.".into();
+    }
+    packed
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    let mut words = tokenize(&split_camel_case(query));
+    words.retain(|w| {
+        w.len() >= 3
+            && !matches!(
+                w.as_str(),
+                "how"
+                    | "what"
+                    | "which"
+                    | "why"
+                    | "does"
+                    | "the"
+                    | "and"
+                    | "are"
+                    | "for"
+                    | "with"
+                    | "from"
+                    | "into"
+                    | "instead"
+                    | "explain"
+            )
+    });
+    words.sort();
+    words.dedup();
+    words
+}
+
+// Long declarations often start with setup. Retain the signature and distinct source windows
+// around query matches, with actual line numbers at each discontinuity.
+fn code_excerpt(
+    code: &str,
+    first_line: usize,
+    cap: usize,
+    terms: &[String],
+    language: &str,
+) -> String {
+    if code.len() <= cap {
+        return code.to_owned();
+    }
+    let lines: Vec<_> = code.split_inclusive('\n').collect();
+    if let Some(complete) = compact_implementation(&lines, first_line, cap, terms, language) {
+        return complete;
+    }
+    let mut offsets = vec![0];
+    for line in &lines {
+        offsets.push(offsets.last().copied().unwrap() + line.len());
+    }
+    let mut ranked: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let text = line.trim_start();
+            let comment = text.starts_with("//") || text.starts_with('#') || text.starts_with('*');
+            let lower = text.to_lowercase();
+            let hits = terms.iter().filter(|w| lower.contains(w.as_str())).count();
+            let branch = text.contains("=>")
+                || text.starts_with("if ")
+                || text.starts_with("match ")
+                || text.starts_with("return ");
+            (
+                if comment {
+                    0
+                } else {
+                    hits * 4 + usize::from(branch)
+                },
+                i,
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|&(score, i)| (std::cmp::Reverse(score), i));
+
+    let start_cap = (cap / 5).min(240);
+    let head_end = offsets
+        .iter()
+        .copied()
+        .take_while(|&p| p <= start_cap)
+        .last()
+        .filter(|&p| p > 0)
+        .unwrap_or(code.floor_char_boundary(start_cap));
+    let mut out = code[..head_end].trim_end().to_owned();
+    let window = cap.saturating_sub(out.len()) / 3;
+    let mut windows = Vec::new();
+    for (score, i) in ranked {
+        if score == 0 {
             break;
         }
-        remaining -= length;
-    }
-    sections.join("\n\n")
-}
-
-fn format_code_section(chunks: &[ScoredChunk<CodeChunk>]) -> String {
-    let mut out = String::from("## Relevant Code\n");
-
-    for scored in chunks {
-        let chunk = &scored.chunk;
-        out.push_str(&format!(
-            "\n### `{}` in {} ({}:{})\n",
-            chunk.identifier, chunk.project_name, chunk.file_path, chunk.start_line,
-        ));
-        if let Some(ref doc) = chunk.docstring {
-            out.push_str(&format!("**Docs:** {}\n", truncate(doc, 600)));
+        if offsets[i + 1] <= head_end {
+            continue;
         }
-        out.push_str(&format!(
-            "```{}\n{}\n```\n",
-            chunk.language,
-            truncate(chunk.code_content.trim(), 2400)
-        ));
-    }
-
-    out
-}
-
-fn format_readme_section(chunks: &[ScoredChunk<ReadmeChunk>]) -> String {
-    let mut out = String::from("## Project Documentation\n");
-
-    for scored in chunks {
-        let chunk = &scored.chunk;
-        out.push_str(&format!(
-            "\n### {}\n{}\n",
-            chunk.project_name,
-            truncate(&chunk.content, 800)
-        ));
-    }
-
-    out
-}
-
-fn format_crate_section(chunks: &[ScoredChunk<CrateChunk>]) -> String {
-    let mut out = String::from("## Crate Structure\n");
-
-    for scored in chunks {
-        let chunk = &scored.chunk;
-        let desc = chunk
-            .description
-            .as_deref()
-            .unwrap_or("No description available");
-        let deps = if chunk.dependencies.is_empty() {
-            "none".to_string()
+        let mut start = offsets[i];
+        if i > 0 && lines[i - 1].len() < window / 4 {
+            start = offsets[i - 1];
+        }
+        if lines[i].len() > window {
+            // ASCII folding preserves byte positions even in a line containing Unicode.
+            let line = lines[i].to_ascii_lowercase();
+            let after = head_end.saturating_sub(offsets[i]).min(line.len());
+            if let Some(hit) = terms
+                .iter()
+                .filter_map(|term| line[after..].find(term))
+                .min()
+            {
+                start =
+                    code.floor_char_boundary((offsets[i] + after + hit).saturating_sub(window / 5));
+            }
+        }
+        let start = start.max(head_end);
+        let first = offsets.partition_point(|&offset| offset <= start) - 1;
+        let marker = format!("\n… (line {})\n", first_line.saturating_add(first));
+        let end_limit =
+            code.floor_char_boundary((start + window.saturating_sub(marker.len())).min(code.len()));
+        if start >= end_limit || offsets[i] >= end_limit {
+            continue;
+        }
+        let end = offsets
+            .partition_point(|&o| o <= end_limit)
+            .saturating_sub(1);
+        let end = if offsets[end] > offsets[i] {
+            offsets[end]
         } else {
-            chunk.dependencies.join(", ")
+            end_limit
         };
-
-        out.push_str(&format!(
-            "\n### Crate `{}` ({})\n**Description:** {}\n**Local dependencies:** {}\n",
-            chunk.crate_name, chunk.project_name, desc, deps
-        ));
+        if windows.iter().any(|&(a, b, _)| start < b && end > a) {
+            continue;
+        }
+        windows.push((start, end, marker));
+        if windows.len() == 3 {
+            break;
+        }
     }
-
+    if windows.is_empty() {
+        // Queries sometimes name only the routine. Keep its setup and final return/dispatch.
+        let head = code.floor_char_boundary(cap * 2 / 3);
+        out = code[..head].trim_end().to_owned();
+    }
+    if windows.len() < 3 {
+        let tail_bytes = window.saturating_sub(40);
+        let target = code.len().saturating_sub(tail_bytes);
+        let line = offsets
+            .partition_point(|&p| p < target)
+            .min(lines.len() - 1);
+        let start = offsets[line].max(code.ceil_char_boundary(target));
+        if start > head_end && start < code.len() && windows.iter().all(|&(_, end, _)| end <= start)
+        {
+            windows.push((
+                start,
+                code.len(),
+                format!("\n… (line {})\n", first_line.saturating_add(line)),
+            ));
+        }
+    }
+    windows.sort_by_key(|w| w.0);
+    for (start, end, marker) in windows {
+        out.push_str(&marker);
+        out.push_str(code[start..end].trim_end());
+    }
     out
 }
 
-fn format_module_doc_section(chunks: &[ScoredChunk<ModuleDocChunk>]) -> String {
-    let mut out = String::from("## Module Documentation\n");
-
-    for scored in chunks {
-        let chunk = &scored.chunk;
-        out.push_str(&format!(
-            "\n### Module `{}` ({})\n{}\n",
-            chunk.module_name,
-            chunk.project_name,
-            truncate(&chunk.doc_content, 600)
-        ));
+/// If eliding standalone comments suffices, keep every executable line and spend
+/// spare space on the most relevant whole comment blocks. Mark source discontinuities.
+fn compact_implementation(
+    lines: &[&str],
+    first_line: usize,
+    cap: usize,
+    terms: &[String],
+    language: &str,
+) -> Option<String> {
+    let prefix = match language {
+        "rust" | "javascript" | "typescript" | "go" | "java" | "c" | "cpp" => "//",
+        "python" | "ruby" | "bash" | "shell" => "#",
+        _ => return None,
+    };
+    let mut keep: Vec<_> = lines
+        .iter()
+        .map(|l| !l.trim_start().starts_with(prefix))
+        .collect();
+    let render = |included: &[bool]| {
+        let mut out = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            if included[i] {
+                if i > 0 && !included[i - 1] {
+                    out.push_str(&format!("… (line {})\n", first_line.saturating_add(i)));
+                }
+                out.push_str(line);
+            }
+        }
+        out
+    };
+    // Reject large implementations before allocating an additional copy of the source.
+    let body_len: usize = lines
+        .iter()
+        .zip(&keep)
+        .filter(|(_, included)| **included)
+        .map(|(l, _)| l.len())
+        .sum();
+    if body_len == 0 || body_len > cap {
+        return None;
     }
-
-    out
-}
-
-fn format_folder_section(chunks: &[ScoredChunk<FolderChunk>]) -> String {
-    let mut out = String::from("## Relevant Folders\n");
-
-    for scored in chunks {
-        let chunk = &scored.chunk;
-        // `summary_text` is already a complete 5-line synopsis — drop it in
-        // as-is rather than redundantly listing each field.
-        out.push_str(&format!(
-            "\n### `{}` ({})\n{}\n",
-            chunk.folder_path, chunk.project_name, chunk.summary_text
-        ));
+    let base = render(&keep);
+    let mut remaining = cap.checked_sub(base.len())?;
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if keep[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut size = 0;
+        let mut hits = 0;
+        while i < lines.len() && !keep[i] {
+            let lower = lines[i].to_lowercase();
+            hits += terms.iter().filter(|t| lower.contains(t.as_str())).count();
+            size += lines[i].len();
+            i += 1;
+        }
+        blocks.push((std::cmp::Reverse(hits), start, i, size));
     }
-
-    out
-}
-
-fn format_cluster_section(chunks: &[ScoredChunk<ClusterChunk>]) -> String {
-    let mut out = String::from("## Emergent Subsystems\n");
-
-    for scored in chunks {
-        let chunk = &scored.chunk;
-        // `summary_text` is already a complete template synopsis (size, key
-        // types/functions, files, cohesion, likely concern) — drop it in
-        // as-is, same as the folder section.
-        out.push_str(&format!(
-            "\n### `{}` ({})\n{}\n",
-            chunk.path, chunk.project_name, chunk.summary_text
-        ));
+    blocks.sort_unstable();
+    for (_, start, end, size) in blocks {
+        if size <= remaining {
+            keep[start..end].fill(true);
+            remaining -= size;
+        }
     }
-
-    out
-}
-
-fn format_file_section(chunks: &[ScoredChunk<FileChunk>]) -> String {
-    let mut out = String::from("## Relevant Files\n");
-
-    for scored in chunks {
-        let chunk = &scored.chunk;
-        out.push_str(&format!(
-            "\n### `{}` ({})\n{}\n",
-            chunk.file_path, chunk.project_name, chunk.summary_text
-        ));
-    }
-
-    out
+    Some(render(&keep))
 }
 
 /// Build the complete prompt sent to the LLM
@@ -232,6 +562,7 @@ fn truncate(s: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
     use crate::intent::QueryIntent;
+    use crate::retriever::ScoredChunk;
 
     fn scored<T>(chunk: T, score: f32) -> ScoredChunk<T> {
         ScoredChunk { chunk, score }
@@ -572,5 +903,220 @@ mod tests {
         assert!(context.len() <= MAX_EVIDENCE_BYTES);
         assert!(context.contains("process_data"));
         assert_eq!(truncate("文書", 4), "文");
+    }
+
+    fn empty_result() -> RetrievalResult {
+        RetrievalResult {
+            code_chunks: vec![],
+            readme_chunks: vec![],
+            crate_chunks: vec![],
+            module_doc_chunks: vec![],
+            folder_chunks: vec![],
+            file_chunks: vec![],
+            cluster_chunks: vec![],
+            intent: QueryIntent::Implementation,
+        }
+    }
+
+    #[test]
+    fn governing_match_arm_after_setup_precedes_documentation() {
+        let mut c = sample_code_chunk();
+        c.code_content = format!(
+            "fn route(intent: Intent) {{\n{}match intent {{\nIntent::Comparison => {{\n    protect_graph_edges();\n    rerank_independently();\n}}\n}}\n}}",
+            "    initialize_表();\n".repeat(220)
+        );
+        let mut readme = sample_readme_chunk();
+        readme.content = "Old plan: use the same policy everywhere.".into();
+        let result = RetrievalResult {
+            code_chunks: vec![scored(c, 0.7)],
+            readme_chunks: vec![scored(readme, 0.99)],
+            ..empty_result()
+        };
+        let packed = pack_context(
+            "How does comparison protect graph edges?",
+            &result,
+            &GroundingQuery::default(),
+            None,
+        );
+        assert!(
+            packed.text.find("protect_graph_edges()").unwrap()
+                < packed.text.find("Old plan").unwrap()
+        );
+        assert!(
+            packed.text.contains("Intent::Comparison")
+                && packed.text.contains("rerank_independently")
+        );
+        assert!(packed.text.contains("… (line "));
+        assert!(packed.text.len() <= MAX_EVIDENCE_BYTES);
+    }
+
+    #[test]
+    fn long_lines_keep_utf8_and_the_matching_expression() {
+        let code = format!(
+            "fn decide() {{ /* {} */ enable_wildcard(); {} }}",
+            "界".repeat(2000),
+            "文".repeat(500)
+        );
+        let excerpt = code_excerpt(&code, 14, 850, &query_terms("enable wildcard"), "rust");
+        assert!(excerpt.contains("enable_wildcard()"));
+        assert!(excerpt.contains("… (line 14)"));
+        assert!(excerpt.len() <= 850);
+    }
+
+    #[test]
+    fn routine_only_question_keeps_final_expression() {
+        let code = format!(
+            "fn compute() {{\n{}    normalized_value\n}}",
+            "    accumulate();\n".repeat(250)
+        );
+        let excerpt = code_excerpt(&code, 1, 850, &query_terms("compute"), "rust");
+        assert!(excerpt.contains("normalized_value") && excerpt.starts_with("fn compute"));
+        assert!(excerpt.len() <= 850);
+    }
+
+    #[test]
+    fn comment_heavy_policy_retains_all_executable_arms_and_their_values() {
+        let source = include_str!("intent.rs");
+        let from_signature = &source[source.find("pub fn arm_policy(").unwrap()..];
+        let function = &from_signature[..from_signature.find("\n}").unwrap() + 2];
+        let excerpt = code_excerpt(
+            function,
+            1,
+            1800,
+            &query_terms("How does intent classification gate which retrieval arms run?"),
+            "rust",
+        );
+        for line in function
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+        {
+            assert!(
+                excerpt.lines().any(|actual| actual == line),
+                "missing source line: {line}"
+            );
+        }
+        assert_eq!(excerpt.matches("=> ArmPolicy {").count(), 4);
+        assert!(excerpt.contains("… (line ") && excerpt.len() <= 1800);
+    }
+
+    #[test]
+    fn matched_file_promotes_only_code_at_the_same_project_and_path() {
+        let mut here = sample_code_chunk();
+        here.project_name = "requested".into();
+        here.file_path = "src/elements.rs".into();
+        here.identifier = "requested_implementation".into();
+        let mut sibling = here.clone();
+        sibling.project_name = "sibling".into();
+        sibling.identifier = "sibling_implementation".into();
+        let file = FileChunk {
+            file_path: here.file_path.clone(),
+            project_name: here.project_name.clone(),
+            language: "rust".into(),
+            imports: vec![],
+            exports: vec!["Card".into()],
+            purpose: None,
+            summary_text: "Contains Card.".into(),
+            chunk_id: "file".into(),
+            content_hash: "hash".into(),
+            embedding_model_version: "model".into(),
+        };
+        let result = RetrievalResult {
+            code_chunks: vec![scored(sibling, 0.99), scored(here, 0.1)],
+            file_chunks: vec![scored(file, 0.8)],
+            ..empty_result()
+        };
+        let query = "Explain Element in requested";
+        let plan = GroundingQuery::from_retrieved(query, &result);
+        let packed = pack_context(query, &result, &plan, None);
+        assert!(packed.text.contains("Indexed exports: Card"));
+        assert!(packed.text.contains(
+            "The retrieved code chunks for requested do not include an exact declaration of `Element`."
+        ));
+        assert!(
+            packed.text.find("requested_implementation").unwrap()
+                < packed.text.find("sibling_implementation").unwrap()
+        );
+        assert_eq!(packed.source_keys.len(), 3);
+        assert_eq!(
+            packed.exact_keys,
+            HashSet::from([("requested".into(), "file".into())])
+        );
+    }
+
+    #[test]
+    fn earlier_lookup_and_unretrieved_anchor_cannot_supply_evidence() {
+        let mut old = sample_code_chunk();
+        old.identifier = "PreviousDefinition".into();
+        old.code_content = "class PreviousDefinition { old_payload() }".into();
+        let mut elsewhere = old.clone();
+        elsewhere.chunk_id = "outside".into();
+        elsewhere.file_path = "outside.rs".into();
+        let old_result = RetrievalResult {
+            code_chunks: vec![scored(old.clone(), 1.0), scored(elsewhere, 0.9)],
+            ..empty_result()
+        };
+        let query = "Explain the class PreviousDefinition in my_project";
+        let plan = GroundingQuery::from_retrieved(query, &old_result);
+
+        // The same project and ID now refer to a different payload in the actual result.
+        let mut current = old;
+        current.identifier = "CurrentDefinition".into();
+        current.code_content = "class CurrentDefinition { current_payload() }".into();
+        let current_key = (current.project_name.clone(), current.chunk_id.clone());
+        let result = RetrievalResult {
+            code_chunks: vec![scored(current, 0.9)],
+            ..empty_result()
+        };
+        let packed = pack_context(query, &result, &plan, Some(("my_project", "outside")));
+        assert!(packed.text.contains("current_payload()"));
+        assert!(!packed.text.contains("old_payload") && !packed.text.contains("outside.rs"));
+        assert!(packed.text.contains("retrieved code chunks for my_project"));
+        assert_eq!(packed.source_keys, HashSet::from([current_key]));
+        assert!(packed.exact_keys.is_empty());
+    }
+
+    #[test]
+    fn anchor_and_reported_keys_agree_with_evidence_under_pressure() {
+        let code_chunks = (0..18)
+            .map(|i| {
+                let mut c = sample_code_chunk();
+                c.chunk_id = format!("id_{i:02}");
+                c.identifier = format!("symbol_{i:02}");
+                c.code_content = format!(
+                    "fn {}() {{\n{}\n}}",
+                    c.identifier,
+                    "    consume_値();\n".repeat(105)
+                );
+                scored(c, 0.9)
+            })
+            .collect::<Vec<_>>();
+        let anchor = code_chunks.last().unwrap().chunk.clone();
+        let result = RetrievalResult {
+            code_chunks,
+            ..empty_result()
+        };
+        let packed = pack_context(
+            "How does this work?",
+            &result,
+            &GroundingQuery::default(),
+            Some((&anchor.project_name, &anchor.chunk_id)),
+        );
+        assert!(packed.text.find("symbol_17").unwrap() < packed.text.find("symbol_00").unwrap());
+        assert_eq!(packed.text.matches("### `symbol_17`").count(), 1);
+        assert_eq!(
+            packed.exact_keys,
+            HashSet::from([(anchor.project_name, anchor.chunk_id)])
+        );
+        assert!(packed.source_keys.len() < result.code_chunks.len());
+        for entry in &result.code_chunks {
+            let c = &entry.chunk;
+            assert_eq!(
+                packed.text.contains(&format!("### `{}`", c.identifier)),
+                packed
+                    .source_keys
+                    .contains(&(c.project_name.clone(), c.chunk_id.clone()))
+            );
+        }
+        assert!(packed.text.len() <= MAX_EVIDENCE_BYTES);
     }
 }

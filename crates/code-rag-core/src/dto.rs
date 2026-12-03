@@ -1,6 +1,6 @@
-use serde::{Deserialize, Serialize};
-
+use code_rag_engine::context::PackedContext;
 use code_rag_engine::retriever::RetrievalResult;
+use serde::{Deserialize, Serialize};
 
 /// Source reference in a chat response. Carries chunk-type discriminator,
 /// stable chunk id, and display fields. Used by both the HTTP `/chat`
@@ -29,6 +29,9 @@ pub struct SourceInfo {
     pub relevance_pct: u8,
     /// Line number (code chunks only, 0 for others)
     pub line: usize,
+    /// The indexed declaration or file matched an explicit name in the question.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 /// Build sorted source list from all chunk types in a retrieval result.
@@ -46,9 +49,24 @@ pub fn build_sources(result: &RetrievalResult) -> Vec<SourceInfo> {
             relevance: flat.relevance,
             relevance_pct: (flat.relevance * 100.0).round() as u8,
             line: flat.line.unwrap_or(0),
+            exact: false,
         })
         .collect()
     // Already sorted by flatten() — relevance DESC, file_path ASC
+}
+
+/// Display only retrieved rows admitted to the prompt, marking exact name matches.
+pub fn build_packed_sources(result: &RetrievalResult, packed: &PackedContext) -> Vec<SourceInfo> {
+    let mut sources = build_sources(result);
+    let mut remaining = packed.source_keys.clone();
+    sources.retain_mut(|source| {
+        let key = (source.project.clone(), source.chunk_id.clone());
+        source.exact = packed.exact_keys.contains(&key);
+        remaining.remove(&key)
+    });
+    // Present exact rows first, retaining their real scores and the rank order within each group.
+    sources.sort_by_key(|source| !source.exact);
+    sources
 }
 
 #[cfg(test)]
@@ -60,6 +78,48 @@ mod tests {
 
     fn scored<T>(chunk: T, score: f32) -> ScoredChunk<T> {
         ScoredChunk { chunk, score }
+    }
+
+    #[test]
+    fn packed_sources_preserve_provenance_and_only_show_included_rows() {
+        let first = sample_code_chunk();
+        let sibling = CodeChunk {
+            project_name: "sibling".into(),
+            ..first.clone()
+        };
+        let skipped = CodeChunk {
+            chunk_id: "omitted".into(),
+            ..first.clone()
+        };
+        let result = RetrievalResult {
+            code_chunks: vec![
+                scored(first.clone(), 0.6),
+                scored(sibling.clone(), 0.8),
+                scored(skipped, 0.7),
+            ],
+            readme_chunks: vec![],
+            crate_chunks: vec![],
+            module_doc_chunks: vec![],
+            folder_chunks: vec![],
+            file_chunks: vec![],
+            cluster_chunks: vec![],
+            intent: QueryIntent::Implementation,
+        };
+        let first_key = (first.project_name, first.chunk_id);
+        let sibling_key = (sibling.project_name, sibling.chunk_id);
+        let missing = ("outside".into(), "not-retrieved".into());
+        let packed = PackedContext {
+            source_keys: [first_key.clone(), sibling_key, missing.clone()].into(),
+            exact_keys: [first_key, missing].into(),
+            ..Default::default()
+        };
+        let sources = build_packed_sources(&result, &packed);
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0].exact);
+        assert_eq!(sources[0].relevance, 0.6);
+        assert!(!sources[1].exact);
+        assert_eq!(sources[1].project, "sibling");
+        assert_eq!(sources[1].relevance, 0.8);
     }
 
     fn sample_code_chunk() -> CodeChunk {
