@@ -279,6 +279,20 @@ impl GroundingQuery {
     /// A code chunk's identifier describes its declaration; a file name or a
     /// reference inside a snippet does not establish a separate declaration.
     pub fn ground_retrieved(&self, result: &RetrievalResult) -> Grounding {
+        self.ground_with_file_lines(result, &BTreeSet::new())
+    }
+
+    pub(crate) fn requested_names(&self) -> &[String] {
+        &self.terms
+    }
+
+    /// A declaration shown in a retrieved file is also evidence, even if the
+    /// chunker did not return a separate code row for that declaration.
+    pub(crate) fn ground_with_file_lines(
+        &self,
+        result: &RetrievalResult,
+        shown: &BTreeSet<(String, String)>,
+    ) -> Grounding {
         let mut found = Grounding::default();
         if !self.projects.is_empty() {
             found
@@ -321,7 +335,10 @@ impl GroundingQuery {
                 .chain(paths.iter().map(|f| &f.project_name))
                 .collect();
             let projects: Vec<_> = if self.projects.is_empty() {
-                if matching_projects.is_empty() && self.explicit_symbols.contains(term) {
+                if matching_projects.is_empty()
+                    && self.explicit_symbols.contains(term)
+                    && !shown.iter().any(|(_, name)| name == term)
+                {
                     found.notes.push(missing_declaration(term, None));
                 }
                 if matching_projects.len() != 1 {
@@ -344,6 +361,7 @@ impl GroundingQuery {
                     .peekable();
                 let absent = declarations.peek().is_none();
                 if absent
+                    && !shown.contains(&(project.clone(), term.clone()))
                     && !self.projects.is_empty()
                     && !file_term(term)
                     && !modules
@@ -359,8 +377,8 @@ impl GroundingQuery {
                             }))
                 {
                     let mut note = missing_declaration(term, Some(project));
-                    if modules.peek().is_some() {
-                        note.push_str(" The similarly named file is a module.");
+                    if let Some(module) = modules.peek() {
+                        note.push_str(&format!(" The matching module is `{}`.", module.file_path));
                     }
                     found.notes.push(note);
                 }
@@ -591,7 +609,7 @@ mod tests {
             found.notes,
             [
                 "Requested projects: game.",
-                "The retrieved code chunks for game do not include an exact declaration of `Element`. The similarly named file is a module.",
+                "The retrieved code chunks for game do not include an exact declaration of `Element`. The matching module is `elements.py`.",
             ]
         );
         // The same question can use the declaration when retrieval returns it.

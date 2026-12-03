@@ -4,10 +4,10 @@ export function createGenerator({ onProgress = () => {} } = {}) {
     let disposed = false;
     return {
         get ready() { return session.ready; },
-        async generate(prompt) {
+        async generate(prompt, onGenerationProgress) {
             if (disposed) throw new Error("Local model closed.");
             if (session.failed) session = openWorker(onProgress);
-            return session.generate(prompt);
+            return session.generate(prompt, onGenerationProgress);
         },
         dispose() {
             disposed = true;
@@ -43,6 +43,8 @@ function openWorker(onProgress) {
         if (data.type === "error" && data.id == null) return stop(new Error(data.message));
         const request = pending.get(data.id);
         if (!request) return;
+        if (data.type === "generation-progress") return request.onGenerationProgress?.(data.progress);
+        if (data.type !== "error" && data.type !== "answer") return;
         pending.delete(data.id);
         if (data.type === "error") request.reject(new Error(data.message));
         else request.resolve(data.answer);
@@ -51,13 +53,18 @@ function openWorker(onProgress) {
     return {
         get failed() { return Boolean(stopped); },
         ready,
-        async generate(prompt) {
+        async generate(prompt, onGenerationProgress) {
             await ready;
             if (stopped) throw stopped;
             const id = ++requestId;
             return new Promise((resolve, reject) => {
-                pending.set(id, { resolve, reject });
-                worker.postMessage({ type: "generate", id, prompt });
+                pending.set(id, { resolve, reject, onGenerationProgress });
+                try {
+                    worker.postMessage({ type: "generate", id, prompt });
+                } catch (error) {
+                    pending.delete(id);
+                    reject(error);
+                }
             });
         },
         dispose() { stop(new Error("Local model closed.")); },

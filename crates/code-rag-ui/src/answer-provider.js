@@ -51,6 +51,11 @@ export async function prepareAnswerProvider(listener, retry) {
     }
 }
 
-export async function generateAnswer(prompt) {
-    return (await loadProvider()).generate(prompt);
+export async function generateAnswer(prompt, listener) {
+    const provider = await loadProvider();
+    return provider.generate(prompt, ({ phase, completed, total }) => {
+        if (phase === "tokenize") listener?.("Preparing prompt");
+        if (phase === "prefill") listener?.(`Reading retrieved sources · ${completed} of ${total} prompt tokens`);
+        if (phase === "decode") listener?.(`Generating answer · ${completed} ${completed === 1 ? "token" : "tokens"}`);
+    });
 }

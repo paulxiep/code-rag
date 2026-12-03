@@ -158,13 +158,12 @@ fn standalone_app() -> impl IntoView {
     use std::sync::Arc;
 
     // Source links are optional for older exports and local standalone indexes.
-    let (source_revisions, set_source_revisions) = signal(source_links::SourceRevisions::default());
-    provide_context(source_revisions);
-    spawn_local(async move {
-        if let Some(revisions) = source_links::SourceRevisions::load().await {
-            set_source_revisions.set(revisions);
-        }
+    let source_revisions = LocalResource::new(|| async {
+        source_links::SourceRevisions::load()
+            .await
+            .unwrap_or_default()
     });
+    provide_context(source_revisions);
 
     // R5: active tab + the topology→chat pending-query channel.
     let tab: RwSignal<ActiveTab> = RwSignal::new(ActiveTab::Chat);

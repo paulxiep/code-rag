@@ -1,50 +1,26 @@
-// Cross-encoder reranking via transformers.js (ms-marco-MiniLM-L-6-v2, ~22MB quantized)
-// Lazy-loads the model on first use; cached in IndexedDB after first download.
-// Must use AutoTokenizer + AutoModelForSequenceClassification with text_pair,
-// NOT pipeline('text-classification') which doesn't handle cross-encoder pairs.
+import { createRetrievalModel, serveRetrievalModel, TRANSFORMERS_URL } from "./retrieval-device.mjs";
 
-let rerankerPromise;
-
-async function createReranker() {
-    const { AutoTokenizer, AutoModelForSequenceClassification } = await import(
-        "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1"
-    );
-    const tokenizer = await AutoTokenizer.from_pretrained(
-        "Xenova/ms-marco-MiniLM-L-6-v2"
-    );
-    const model = await AutoModelForSequenceClassification.from_pretrained(
-        "Xenova/ms-marco-MiniLM-L-6-v2",
-        { dtype: "q8" }
-    );
-    return { tokenizer, model };
-}
-
-function loadReranker() {
-    rerankerPromise ??= createReranker().catch(error => {
-        rerankerPromise = undefined;
-        throw error;
+if (typeof window === "undefined") {
+    serveRetrievalModel(async device => {
+        const { AutoTokenizer, AutoModelForSequenceClassification } = await import(TRANSFORMERS_URL);
+        const id = "Xenova/ms-marco-MiniLM-L-6-v2";
+        const tokenizer = await AutoTokenizer.from_pretrained(id);
+        const model = await AutoModelForSequenceClassification.from_pretrained(id, { device, dtype: "q8" });
+        return async (query, documents) => {
+            // A cross-encoder expects a query/document pair and emits a raw logit per pair.
+            const scores = [];
+            for (const [index, document] of documents.entries()) {
+                const inputs = tokenizer(query, { text_pair: document, padding: true, truncation: true });
+                const { logits } = await model(inputs);
+                const score = logits.data[0];
+                if (!Number.isFinite(score)) throw new Error("MS MARCO returned an invalid logit");
+                scores.push({ index, score });
+            }
+            return scores.sort((a, b) => b.score - a.score);
+        };
     });
-    return rerankerPromise;
+} else {
+    const model = createRetrievalModel("reranker", import.meta.url);
+    window.__codeRagRerank = model.run;
+    window.__codeRagInitReranker = model.init;
 }
-
-window.__codeRagRerank = async function (query, documents) {
-    const { tokenizer, model } = await loadReranker();
-
-    const scores = [];
-    for (let i = 0; i < documents.length; i++) {
-        const inputs = tokenizer(query, {
-            text_pair: documents[i],
-            padding: true,
-            truncation: true,
-        });
-        const output = await model(inputs);
-        scores.push({ index: i, score: output.logits.data[0] });
-    }
-    scores.sort((a, b) => b.score - a.score);
-    return scores;
-};
-
-window.__codeRagInitReranker = async function () {
-    await loadReranker();
-    return true;
-};

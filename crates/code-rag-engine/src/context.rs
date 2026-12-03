@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::grounding::GroundingQuery;
 use super::intent::QueryIntent;
@@ -20,6 +20,8 @@ pub struct PackedContext {
     pub source_keys: HashSet<(String, String)>,
     /// Visible declaration/file matches and the explicit graph anchor.
     pub exact_keys: HashSet<(String, String)>,
+    /// Inclusive, 1-based ranges copied from the immutable file behind this retrieved row.
+    pub file_line_ranges: HashMap<(String, String), Vec<(usize, usize)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,9 +149,18 @@ pub fn pack_answer_context(
     result: &mut RetrievalResult,
     anchor: Option<(&str, &str)>,
 ) -> PackedContext {
+    pack_answer_context_with_files(query, result, anchor, &HashMap::new())
+}
+
+pub fn pack_answer_context_with_files(
+    query: &str,
+    result: &mut RetrievalResult,
+    anchor: Option<(&str, &str)>,
+    files: &HashMap<(String, String), String>,
+) -> PackedContext {
     let plan = GroundingQuery::from_retrieved(query, result);
     plan.scope_results(result);
-    pack_context(query, result, &plan, anchor)
+    pack_with_files(query, result, &plan, anchor, files)
 }
 
 fn pack_context(
@@ -158,10 +169,121 @@ fn pack_context(
     plan: &GroundingQuery,
     anchor: Option<(&str, &str)>,
 ) -> PackedContext {
+    pack_with_files(query, result, plan, anchor, &HashMap::new())
+}
+
+fn pack_with_files(
+    query: &str,
+    result: &RetrievalResult,
+    plan: &GroundingQuery,
+    anchor: Option<(&str, &str)>,
+    files: &HashMap<(String, String), String>,
+) -> PackedContext {
     let terms = query_terms(query);
-    // Derive both priority matches and absence notes from this request's retrieved rows.
-    // External lookups or earlier answers cannot supply source text to the prompt.
-    let grounding = plan.ground_retrieved(result);
+    let mut packed = PackedContext::default();
+    let mut seen = HashSet::new();
+    let mut shown = BTreeSet::new();
+    // Read only files backed by this scoped retrieval. A code-row owner keeps
+    // its original snippet as well as any additional lines read from its file.
+    if !files.is_empty() {
+        let mut candidates: Vec<_> = result
+            .file_chunks
+            .iter()
+            .map(|s| Source::File(&s.chunk))
+            .chain(result.code_chunks.iter().map(|s| Source::Code(&s.chunk)))
+            .collect();
+        candidates.sort_by_key(|s| Some(s.key()) != anchor);
+        let mut paths = HashSet::new();
+        for source in candidates {
+            let (project, id) = source.key();
+            let key = (project.to_owned(), id.to_owned());
+            let Some(body) = files.get(&key) else {
+                continue;
+            };
+            let (path, language, exports) = match source {
+                Source::File(f) => (
+                    f.file_path.as_str(),
+                    f.language.as_str(),
+                    f.exports.as_slice(),
+                ),
+                Source::Code(c) => (c.file_path.as_str(), c.language.as_str(), &[][..]),
+                _ => unreachable!(),
+            };
+            if paths.contains(&(project, path)) {
+                continue;
+            }
+            let Some(read) = crate::file_excerpt::excerpt(
+                body,
+                path,
+                language,
+                exports,
+                plan.requested_names(),
+                &terms,
+                3100,
+            ) else {
+                continue;
+            };
+            let mut entry = format!("## Retrieved File Contents ({project})\n\n{}", read.text);
+            if let Source::Code(c) = source
+                && !read
+                    .ranges
+                    .iter()
+                    .any(|&(a, b)| a <= c.start_line && c.start_line <= b)
+            {
+                let Some(original) = source.render(&terms, 1050) else {
+                    continue;
+                };
+                entry.push_str("\n\n");
+                entry.push_str(&original);
+            }
+            if let Source::File(f) = source {
+                if !f.exports.is_empty() {
+                    entry.push_str("\nIndexed exports: ");
+                    entry.push_str(truncate(&f.exports.join(", "), 220));
+                }
+                let mut imports: Vec<_> = f.imports.iter().map(String::as_str).collect();
+                imports.sort_by_key(|item| {
+                    let symbol = item.split_once(" from ").map_or(*item, |(name, _)| name);
+                    !plan.requested_names().iter().any(|name| name == symbol)
+                });
+                let mut listed = Vec::new();
+                let mut remaining = 260usize;
+                for item in imports {
+                    if item.len() + 2 <= remaining {
+                        remaining -= item.len() + 2;
+                        listed.push(item);
+                    }
+                }
+                if !listed.is_empty() {
+                    entry.push_str("\nIndexed imports into this file: ");
+                    entry.push_str(&listed.join(", "));
+                }
+            }
+            if packed.text.len() + entry.len() + 2 > MAX_EVIDENCE_BYTES - 2500 {
+                continue;
+            }
+            if !packed.text.is_empty() {
+                packed.text.push_str("\n\n");
+            }
+            packed.text.push_str(&entry);
+            shown.extend(
+                read.names
+                    .into_iter()
+                    .map(|name| (project.to_owned(), name)),
+            );
+            packed.file_line_ranges.insert(key.clone(), read.ranges);
+            seen.insert(key);
+            paths.insert((project, path));
+            if paths.len() == 2 {
+                break;
+            }
+        }
+    }
+    let grounding = if shown.is_empty() {
+        plan.ground_retrieved(result)
+    } else {
+        plan.ground_with_file_lines(result, &shown)
+    };
     let exact: Vec<_> = grounding
         .code
         .iter()
@@ -205,8 +327,6 @@ fn pack_context(
         )
         .collect();
 
-    let mut packed = PackedContext::default();
-    let mut seen = HashSet::new();
     let mut section = "";
     let mut append = |source: Source<'_>, cap: usize, limit: usize, packed: &mut PackedContext| {
         let (project, id) = source.key();
@@ -233,14 +353,21 @@ fn pack_context(
         }
     };
 
+    let mut notes = String::new();
     for note in &grounding.notes {
-        if note.is_empty() || packed.text.len() + note.len() + 1 > 900 {
+        if note.is_empty() || notes.len() + note.len() + 1 > 900 {
             continue;
         }
-        if !packed.text.is_empty() {
-            packed.text.push('\n');
+        if !notes.is_empty() {
+            notes.push('\n');
         }
-        packed.text.push_str(note);
+        notes.push_str(note);
+    }
+    if !notes.is_empty() {
+        if !packed.text.is_empty() {
+            notes.push_str("\n\n");
+        }
+        packed.text.insert_str(0, &notes);
     }
     if let Some(key) = anchor
         && let Some(source) = code.iter().chain(&docs).find(|s| s.key() == key)
@@ -1041,6 +1168,169 @@ mod tests {
             packed.exact_keys,
             HashSet::from([("requested".into(), "file".into())])
         );
+    }
+
+    #[test]
+    fn read_retrieved_file_without_a_class_row_and_keep_only_visible_provenance() {
+        let path = "7_wonders/effects.py";
+        let source = concat!(
+            "\"\"\"Example input, not a declaration:\nclass Element:\n\"\"\"\n\n@dataclass\n",
+            "class Effect:\n",
+            "    @staticmethod\n    def translate_production(tokens):\n        return tokens.replace('C', 'B')\n",
+            "    @classmethod\n    def from_dict(cls, payload):\n        label, value = next(iter(payload.items()))\n",
+            "        return globals()[label.capitalize()](value)\n",
+            "    def apply(self, board):\n        raise NotImplementedError\n\n"
+        );
+        let body = format!(
+            "{source}{}",
+            "# incidental mention of Effect and Element\n".repeat(140)
+        );
+        let query = "Explain the classes `Effect` and `Element` in 7 wonders";
+        let file = FileChunk {
+            project_name: "7_wonders".into(),
+            file_path: path.into(),
+            language: "python".into(),
+            exports: vec![],
+            imports: vec![],
+            purpose: None,
+            summary_text: "Inventory only".into(),
+            chunk_id: "retrieved".into(),
+            content_hash: String::new(),
+            embedding_model_version: String::new(),
+        };
+        let key = (file.project_name.clone(), file.chunk_id.clone());
+        let files = HashMap::from([
+            (key.clone(), body.clone()),
+            (
+                ("other".into(), "retrieved".into()),
+                "class Element:\n    POISON = True".into(),
+            ),
+        ]);
+        let mut retrieval = RetrievalResult {
+            file_chunks: vec![scored(file, 0.8)],
+            ..empty_result()
+        };
+        let packed = pack_answer_context_with_files(query, &mut retrieval, None, &files);
+        assert_eq!(packed.source_keys, HashSet::from([key.clone()]));
+        assert_eq!(packed.file_line_ranges[&key], [(5, 15)]);
+        for text in [
+            "effects.py:6",
+            "class Effect:",
+            "translate_production",
+            "from_dict",
+            "label.capitalize()",
+            "def apply(",
+            "raise NotImplementedError",
+        ] {
+            assert!(packed.text.contains(text), "missing {text}");
+        }
+        assert!(packed.text.contains("declaration of `Element`"));
+        assert!(
+            !packed.text.contains("declaration of `Effect`") && !packed.text.contains("POISON")
+        );
+        assert!(
+            !packed.text.contains("incidental mention") && packed.text.len() <= MAX_EVIDENCE_BYTES
+        );
+
+        // A method row can authorize reading its source file, but its own
+        // original label/start line must also have a visible excerpt.
+        let mut code = sample_code_chunk();
+        code.project_name = key.0.clone();
+        code.chunk_id = key.1.clone();
+        code.file_path = path.into();
+        code.language = "python".into();
+        code.identifier = "apply".into();
+        code.start_line = 113;
+        code.code_content = "def apply(self, board):\n    board.enabled = True".into();
+        let mut read_from_code = RetrievalResult {
+            code_chunks: vec![scored(code, 0.8)],
+            ..empty_result()
+        };
+        let backed = pack_answer_context_with_files(query, &mut read_from_code, None, &files);
+        assert_eq!(backed.file_line_ranges[&key], [(5, 15)]);
+        assert!(
+            backed.text.contains("effects.py:113") && backed.text.contains("board.enabled = True")
+        );
+        assert!(!backed.text.contains("declaration of `Effect`"));
+        assert_eq!(backed.source_keys, HashSet::from([key]));
+    }
+
+    #[test]
+    fn ordinary_question_reads_relevant_lines_late_in_a_returned_configuration_file() {
+        let file = FileChunk {
+            file_path: "settings.toml".into(),
+            project_name: "app".into(),
+            language: "toml".into(),
+            exports: vec![],
+            imports: vec![],
+            purpose: None,
+            summary_text: "Settings".into(),
+            chunk_id: "config".into(),
+            content_hash: String::new(),
+            embedding_model_version: String::new(),
+        };
+        let key = (file.project_name.clone(), file.chunk_id.clone());
+        let raw = format!(
+            "{}request_timeout_seconds = 30\n",
+            "# setting documentation\n".repeat(210)
+        );
+        let mut result = RetrievalResult {
+            file_chunks: vec![scored(file, 0.7)],
+            ..empty_result()
+        };
+        let packed = pack_answer_context_with_files(
+            "How long is the request timeout?",
+            &mut result,
+            None,
+            &HashMap::from([(key.clone(), raw)]),
+        );
+        assert!(packed.text.contains("request_timeout_seconds = 30"));
+        assert!(
+            packed.file_line_ranges[&key]
+                .iter()
+                .any(|&(a, b)| a <= 211 && 211 <= b)
+        );
+        assert!(
+            !packed.file_line_ranges[&key]
+                .iter()
+                .any(|&(a, b)| a <= 1 && 1 <= b)
+        );
+    }
+
+    #[test]
+    fn hydrated_file_lists_imported_symbols_separately_from_its_declarations() {
+        let file = FileChunk {
+            file_path: "7_wonders/elements.py".into(),
+            project_name: "7_wonders".into(),
+            language: "python".into(),
+            exports: vec!["Stage".into(), "BuildOption".into()],
+            imports: vec![
+                "dataclass from dataclasses".into(),
+                "Effect from effects".into(),
+            ],
+            purpose: None,
+            summary_text: "Elements inventory".into(),
+            chunk_id: "elements".into(),
+            content_hash: String::new(),
+            embedding_model_version: String::new(),
+        };
+        let key = (file.project_name.clone(), file.chunk_id.clone());
+        let raw = "from dataclasses import dataclass\nfrom effects import Effect\n\nclass Stage:\n    pass\n\nclass BuildOption:\n    pass";
+        let mut result = RetrievalResult {
+            file_chunks: vec![scored(file, 0.8)],
+            ..empty_result()
+        };
+        let packed = pack_answer_context_with_files(
+            "Explain Effect and Element in 7 wonders",
+            &mut result,
+            None,
+            &HashMap::from([(key, raw.into())]),
+        );
+        assert!(packed.text.contains(
+            "Indexed imports into this file: Effect from effects, dataclass from dataclasses"
+        ));
+        assert!(packed.text.contains("Indexed exports: Stage, BuildOption"));
+        assert!(!packed.text.contains("class Effect"));
     }
 
     #[test]

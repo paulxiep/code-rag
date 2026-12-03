@@ -9,7 +9,8 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = prepareAnswerProvider)]
     async fn prepare_status(listener: &js_sys::Function, retry: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = generateAnswer)]
-    async fn generate_answer(prompt: &str) -> Result<JsValue, JsValue>;
+    async fn generate_answer(prompt: &str, listener: &js_sys::Function)
+    -> Result<JsValue, JsValue>;
 }
 
 fn error_message(e: JsValue) -> String {
@@ -22,8 +23,12 @@ fn error_message(e: JsValue) -> String {
         .unwrap_or_else(|| "Unknown generation error".into())
 }
 
-pub async fn generate(prompt: &str) -> Result<String, String> {
-    generate_answer(prompt)
+pub async fn generate(
+    prompt: &str,
+    on_progress: impl FnMut(String) + 'static,
+) -> Result<String, String> {
+    let listener = Closure::wrap(Box::new(on_progress) as Box<dyn FnMut(String)>);
+    generate_answer(prompt, listener.as_ref().unchecked_ref())
         .await
         .map_err(error_message)?
         .as_string()

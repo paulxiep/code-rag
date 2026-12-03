@@ -16,6 +16,9 @@ use crate::data::ChunkIndex;
 use crate::embedder::embed_query;
 use crate::reranker;
 use crate::search;
+use crate::source_links::SourceRevisions;
+
+mod source_files;
 
 /// Build IntentClassifier from pre-computed prototype embeddings in the index.
 pub fn build_classifier(index: &ChunkIndex) -> IntentClassifier {
@@ -41,28 +44,62 @@ pub async fn prepare_chat(
     query_embedding: &[f32],
     index: &ChunkIndex,
     classifier: &IntentClassifier,
+    revisions: &SourceRevisions,
 ) -> Result<PreparedChat, String> {
     let mut result = run_retrieval(&request.query, query_embedding, index, classifier).await;
     if let Some(anchor) = &request.anchor {
         anchor_chunk(&mut result, index, anchor);
     }
-    Ok(prepare_answer(request, result))
+    let anchor = request
+        .anchor
+        .as_ref()
+        .map(|a| (a.project.as_str(), a.chunk_id.as_str()));
+    // This first pass scopes the result and identifies the evidence with room
+    // in the prompt. Downloads use only paths belonging to these returned rows.
+    let indexed = context::pack_answer_context(&request.query, &mut result, anchor);
+    let texts = source_files::read(&request.query, &result, &indexed, anchor, revisions).await;
+    let packed = if texts.is_empty() {
+        indexed
+    } else {
+        context::pack_answer_context_with_files(&request.query, &mut result, anchor, &texts)
+    };
+    Ok(finish_answer(request, &result, packed))
 }
 
-// Grounding only sees what retrieval returned, including any explicitly clicked graph node.
+#[cfg(test)]
 fn prepare_answer(request: &crate::ChatInput, mut result: RetrievalResult) -> PreparedChat {
     let anchor = request
         .anchor
         .as_ref()
         .map(|a| (a.project.as_str(), a.chunk_id.as_str()));
     let packed = context::pack_answer_context(&request.query, &mut result, anchor);
+    finish_answer(request, &result, packed)
+}
+
+fn finish_answer(
+    request: &crate::ChatInput,
+    result: &RetrievalResult,
+    packed: context::PackedContext,
+) -> PreparedChat {
+    let anchor = request
+        .anchor
+        .as_ref()
+        .map(|a| (a.project.as_str(), a.chunk_id.as_str()));
     let prompt = context::build_prompt(&request.query, &packed.text);
-    let mut sources = build_source_list(&result, &packed.exact_keys);
+    let mut sources = build_source_list(result, &packed.exact_keys);
     sources.retain(|s| {
         packed
             .source_keys
             .contains(&(s.project.clone(), s.chunk_id.clone()))
     });
+    for source in &mut sources {
+        if let Some(lines) = packed
+            .file_line_ranges
+            .get(&(source.project.clone(), source.chunk_id.clone()))
+        {
+            source.visible_lines = lines.clone();
+        }
+    }
     if let Some((project, chunk_id)) = anchor
         && let Some(i) = sources
             .iter()
@@ -90,7 +127,8 @@ pub async fn send_chat_standalone(
     classifier: &IntentClassifier,
     auth: &crate::auth::AuthMethod,
 ) -> Result<crate::api::ChatResponse, String> {
-    let prepared = prepare_chat(request, query_embedding, index, classifier).await?;
+    let revisions = SourceRevisions::load().await.unwrap_or_default();
+    let prepared = prepare_chat(request, query_embedding, index, classifier, &revisions).await?;
     let answer = crate::gemini::generate(&prepared.prompt, auth).await?;
     Ok(crate::api::ChatResponse {
         answer,
@@ -134,17 +172,30 @@ fn anchor_chunk(result: &mut RetrievalResult, index: &ChunkIndex, anchor: &crate
         .iter()
         .find(|e| matches(&e.chunk.project_name, &e.chunk.chunk_id))
     {
-        result
-            .file_chunks
-            .retain(|sc| !matches(&sc.chunk.project_name, &sc.chunk.chunk_id));
-        result.file_chunks.insert(
-            0,
-            ScoredChunk {
-                chunk: entry.chunk.clone(),
-                score: ANCHOR_RELEVANCE,
-            },
-        );
+        scope_graph_file(result, &entry.chunk);
     }
+}
+
+/// The automatic file-summary question is about this exact indexed path.
+fn scope_graph_file(result: &mut RetrievalResult, file: &code_rag_types::FileChunk) {
+    let same_file =
+        |project: &str, path: &str| project == file.project_name && path == file.file_path;
+    result.file_chunks = vec![ScoredChunk {
+        chunk: file.clone(),
+        score: ANCHOR_RELEVANCE,
+    }];
+    result
+        .code_chunks
+        .retain(|s| same_file(&s.chunk.project_name, &s.chunk.file_path));
+    result
+        .readme_chunks
+        .retain(|s| same_file(&s.chunk.project_name, &s.chunk.file_path));
+    result
+        .module_doc_chunks
+        .retain(|s| same_file(&s.chunk.project_name, &s.chunk.file_path));
+    result.crate_chunks.clear();
+    result.folder_chunks.clear();
+    result.cluster_chunks.clear();
 }
 
 async fn run_retrieval(
@@ -634,6 +685,7 @@ fn build_source_list(
 ) -> Vec<SourceInfo> {
     let mut sources: Vec<SourceInfo> = Vec::new();
     sources.extend(result.code_chunks.iter().map(|s| SourceInfo {
+        visible_lines: Vec::new(),
         exact: false,
         chunk_type: "code".into(),
         chunk_id: s.chunk.chunk_id.clone(),
@@ -645,6 +697,7 @@ fn build_source_list(
         line: s.chunk.start_line,
     }));
     sources.extend(result.readme_chunks.iter().map(|s| SourceInfo {
+        visible_lines: Vec::new(),
         exact: false,
         chunk_type: "readme".into(),
         chunk_id: s.chunk.chunk_id.clone(),
@@ -656,6 +709,7 @@ fn build_source_list(
         line: 0,
     }));
     sources.extend(result.crate_chunks.iter().map(|s| SourceInfo {
+        visible_lines: Vec::new(),
         exact: false,
         chunk_type: "crate".into(),
         chunk_id: s.chunk.chunk_id.clone(),
@@ -667,6 +721,7 @@ fn build_source_list(
         line: 0,
     }));
     sources.extend(result.module_doc_chunks.iter().map(|s| SourceInfo {
+        visible_lines: Vec::new(),
         exact: false,
         chunk_type: "module_doc".into(),
         chunk_id: s.chunk.chunk_id.clone(),
@@ -678,6 +733,7 @@ fn build_source_list(
         line: 0,
     }));
     sources.extend(result.folder_chunks.iter().map(|s| SourceInfo {
+        visible_lines: Vec::new(),
         exact: false,
         chunk_type: "folder".into(),
         chunk_id: s.chunk.chunk_id.clone(),
@@ -690,6 +746,7 @@ fn build_source_list(
         line: 0,
     }));
     sources.extend(result.file_chunks.iter().map(|s| SourceInfo {
+        visible_lines: Vec::new(),
         exact: false,
         chunk_type: "file".into(),
         chunk_id: s.chunk.chunk_id.clone(),
@@ -701,6 +758,7 @@ fn build_source_list(
         line: 0,
     }));
     sources.extend(result.cluster_chunks.iter().map(|s| SourceInfo {
+        visible_lines: Vec::new(),
         exact: false,
         chunk_type: "cluster".into(),
         chunk_id: s.chunk.chunk_id.clone(),
@@ -785,13 +843,37 @@ mod tests {
         let file = |project| {
             json!({
                 "file_path": "src/lib.rs", "project_name": project, "language": "rust",
-                "exports": [], "imports": [], "purpose": null, "summary_text": "Shared module.",
+                "exports": ["QueuePort", "Error", "Adapter"], "imports": [], "purpose": null, "summary_text": "Shared module.",
                 "chunk_id": "same-file", "content_hash": "same", "embedding_model_version": "bge",
                 "embedding": []
             })
         };
+        let code = |project: &str, path: &str, label: &str, kind: &str, line: usize| {
+            json!({
+                "project_name": project, "file_path": path, "identifier": label, "node_type": kind,
+                "language": "rust", "code_content": format!("{kind} {label} {{}}"),
+                "chunk_id": format!("{label}-{line}"), "start_line": line,
+                "content_hash": "", "embedding_model_version":"bge", "embedding": []
+            })
+        };
+        let module = |path: &str, text: &str| {
+            json!({
+                "file_path":path, "project_name":"selected", "module_name":"lib", "doc_content":text,
+                "chunk_id":path, "content_hash":"", "embedding_model_version":"bge", "embedding":[]
+            })
+        };
         let index: ChunkIndex = serde_json::from_value(json!({
-            "code_chunks": [], "readme_chunks": [], "crate_chunks": [], "module_doc_chunks": [],
+            "code_chunks": [
+                code("other", "src/lib.rs", "Foreign", "trait_item", 1),
+                code("selected", "elsewhere/lib.rs", "Unrelated", "trait_item", 1),
+                code("selected", "src/lib.rs", "internal", "function_item", 2),
+                code("selected", "src/lib.rs", "QueuePort", "impl_item", 11),
+                code("selected", "src/lib.rs", "Error", "enum_item", 3),
+                code("selected", "src/lib.rs", "QueuePort", "trait_item", 9),
+                code("selected", "src/lib.rs", "Adapter", "struct_item", 14)
+            ], "readme_chunks": [], "crate_chunks": [], "module_doc_chunks": [
+                module("elsewhere/lib.rs","A different module."), module("src/lib.rs","The selected module's own docs.")
+            ],
             "file_chunks": [file("other"), file("selected")], "intent_prototypes": {},
             "projects": ["selected", "other"]
         }))
@@ -824,7 +906,24 @@ mod tests {
             }),
         };
         let mut click_result = retrieved();
+        click_result.code_chunks.push(ScoredChunk {
+            chunk: index.code_chunks[4].chunk.clone(),
+            score: 0.71,
+        });
+        click_result.code_chunks.push(ScoredChunk {
+            chunk: index.code_chunks[1].chunk.clone(),
+            score: 0.95,
+        });
         anchor_chunk(&mut click_result, &index, click.anchor.as_ref().unwrap());
+        assert_eq!(
+            click_result
+                .code_chunks
+                .iter()
+                .map(|s| (s.chunk.identifier.as_str(), s.chunk.start_line))
+                .collect::<Vec<_>>(),
+            [("Error", 3)]
+        );
+        assert_eq!(click_result.code_chunks[0].score, 0.71);
         let clicked = prepare_answer(&click, click_result);
         let source = &clicked.sources[0];
         assert_eq!(
@@ -834,6 +933,18 @@ mod tests {
                 source.chunk_type.as_str()
             ),
             ("selected", "src/lib.rs", "file")
+        );
+        assert!(!clicked.prompt.contains("trait_item QueuePort {}"));
+        assert!(!clicked.prompt.contains("The selected module's own docs."));
+        assert!(
+            !clicked.prompt.contains("A different module.")
+                && !clicked.prompt.contains("Unrelated")
+        );
+        assert!(
+            clicked
+                .sources
+                .iter()
+                .any(|s| s.label == "Error" && s.line == 3)
         );
         let after = manual();
         assert_eq!(before.prompt, after.prompt);

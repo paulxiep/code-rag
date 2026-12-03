@@ -44,6 +44,10 @@ pub struct SourceInfo {
     #[serde(default)]
     pub exact: bool,
     pub line: usize,
+    /// Inclusive, 1-based lines of the revision-pinned file actually shown to the generator.
+    #[cfg(feature = "standalone")]
+    #[serde(default)]
+    pub visible_lines: Vec<(usize, usize)>,
 }
 
 /// GET /projects response

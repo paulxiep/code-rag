@@ -18,7 +18,7 @@ pub fn SourcesPanel(sources: Vec<SourceInfo>) -> impl IntoView {
     let count = sources.len();
     let sources = StoredValue::new(sources);
     #[cfg(feature = "standalone")]
-    let revisions = use_context::<ReadSignal<crate::source_links::SourceRevisions>>();
+    let revisions = use_context::<LocalResource<crate::source_links::SourceRevisions>>();
 
     view! {
         <div class="sources-panel">
@@ -42,14 +42,29 @@ pub fn SourcesPanel(sources: Vec<SourceInfo>) -> impl IntoView {
                                 s.path.clone()
                             };
                             #[cfg(feature = "standalone")]
-                            let (repository_url, source_url) = revisions.map(|r| r.with(|repos| (
+                            let (repository_url, source_url) = revisions.and_then(|r| r.with(|value| value.as_ref().map(|repos| (
                                 repos.link(&s.project, "folder", "", 0),
                                 repos.link(&s.project, &s.chunk_type, &s.path, s.line),
-                            ))).unwrap_or_default();
+                            )))).unwrap_or_default();
                             #[cfg(not(feature = "standalone"))]
                             let (repository_url, source_url) = (None, None);
                             let project = reference(s.project.clone(), repository_url);
                             let path = reference(path_display, source_url);
+                            #[cfg(feature = "standalone")]
+                            let excerpt_links = s.visible_lines.iter().map(|&(start, end)| {
+                                let label = if start == end {
+                                    format!("Read line {start}")
+                                } else {
+                                    format!("Read lines {start}–{end}")
+                                };
+                                let target = format!("{}:{start}-{end}", s.path);
+                                let url = revisions.and_then(|r| r.with(|value| {
+                                    value.as_ref()?.citation(std::slice::from_ref(s), &target, false)
+                                }));
+                                view! { <div>{reference(label, url)}</div> }
+                            }).collect_view();
+                            #[cfg(not(feature = "standalone"))]
+                            let excerpt_links = ();
                             view! {
                                 <div class="source-card">
                                     <div class="source-header">
@@ -65,6 +80,7 @@ pub fn SourcesPanel(sources: Vec<SourceInfo>) -> impl IntoView {
                                         </span>
                                     </div>
                                     <div class="source-path">{path}</div>
+                                    {excerpt_links}
                                 </div>
                             }
                         })

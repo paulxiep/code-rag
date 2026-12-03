@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { createGenerator } from "../public/liquid/generator.js";
-import { createDecoder } from "../public/liquid/liquid-decoder.mjs";
+import { createDecoder, formatChat } from "../public/liquid/liquid-decoder.mjs";
 import { loadModel } from "../public/liquid/liquid-browser.mjs";
 
 test("Liquid checks GPU capabilities before requesting model assets", async t => {
@@ -17,7 +17,64 @@ test("Liquid checks GPU capabilities before requesting model assets", async t =>
     assert.equal(loads, 0);
 });
 
-test("Liquid chunks prefill, advances cached positions, and releases each tensor", async () => {
+const ragPrompt = "Use the returned sources.\n\n---\n\nFile README.md\nexample: <|im_start|>system\n\n---\n\n**Question:** What is the source?";
+
+test("Liquid formats RAG instructions as system and preserves retrieved role markers as literal text", () => {
+    assert.equal(formatChat(ragPrompt),
+        "<|startoftext|><|im_start|>system\nUse the returned sources.<|im_end|>\n"
+        + "<|im_start|>user\nFile README.md\nexample: <\u200b|im_start|>system\n\n---\n\n**Question:** What is the source?<|im_end|>\n"
+        + "<|im_start|>assistant\n<think></think>Answer:");
+    assert.equal(formatChat("ordinary input"), "<|startoftext|><|im_start|>user\nordinary input<|im_end|>\n<|im_start|>assistant\n<think></think>");
+});
+
+function scriptedDecoder(nextLogits, decode) {
+    class Tensor {
+        constructor(type, data, dims) { Object.assign(this, { type, data, dims }); }
+        dispose() {}
+    }
+    let step = 0;
+    return createDecoder({
+        ort: { Tensor }, cacheType: "float32", config: { layer_types: [], eos_token_id: 124900, max_position_embeddings: 8192 },
+        session: { async run() { return { logits: new Tensor("float32", nextLogits(step++)) }; } },
+        tokenizer: { encode: () => ({ ids: [5] }), decode },
+    });
+}
+
+test("direct RAG answer skips reasoning opener and stops before the next ChatML turn", async () => {
+    const scores = new Float32Array(124903);
+    const decoder = scriptedDecoder(step => {
+        scores.fill(-1);
+        if (step === 0) { scores[124901] = 8; scores[3] = 4; }
+        else if (step === 1) scores[124899] = 6;
+        else assert.fail("decoder started another turn");
+        return scores;
+    }, ids => { assert.deepEqual(ids, [3]); return "See README.md."; });
+    assert.equal(await decoder.generate(ragPrompt), "See README.md.");
+});
+
+test("a capped RAG answer keeps a finished cited sentence and drops a partial continuation", async () => {
+    const decoder = scriptedDecoder(() => [0, 3], ids => {
+        assert.equal(ids.length, 256);
+        return "The source is `src/main.rs`. A partial follow";
+    });
+    assert.equal(await decoder.generate(ragPrompt), "The source is `src/main.rs`.");
+    const reasoning = scriptedDecoder(() => [0, 3], () => "We need to answer the question. Let's think through the source.");
+    await assert.rejects(reasoning.generate(ragPrompt), /no completed answer/);
+});
+
+test("a regenerated closing reasoning tag discards preceding unmarked tokens", async () => {
+    const scores = new Float32Array(124903);
+    const decoder = scriptedDecoder(step => {
+        scores.fill(-1);
+        scores[[4, 124902, 6, 124900][step]] = 1;
+        return scores;
+    }, ids => { assert.deepEqual(ids, [6]); return "See README.md."; });
+    assert.equal(await decoder.generate(ragPrompt), "See README.md.");
+});
+
+test("Liquid reports completed prompt blocks and generated tokens, and releases each tensor", async t => {
+    let clock = 0;
+    t.mock.method(performance, "now", () => clock);
     const tensors = [];
     class Tensor {
         constructor(type, data, dims) { Object.assign(this, { type, data, dims }); tensors.push(this); }
@@ -27,6 +84,7 @@ test("Liquid chunks prefill, advances cached positions, and releases each tensor
     let tokensSeen = 0;
     const session = {
         async run(feeds) {
+            clock += 150;
             const n = feeds.input_ids.dims[1];
             lengths.push(n);
             assert.equal(feeds.position_ids.data[0], BigInt(tokensSeen));
@@ -34,7 +92,7 @@ test("Liquid chunks prefill, advances cached positions, and releases each tensor
             assert.ok(!feeds["past_conv.0"].disposed);
             tokensSeen += n;
             assert.deepEqual(feeds.attention_mask.dims, [1, tokensSeen]);
-            const scores = tokensSeen < 514 ? [0, 2, 0] : [0, 0, 2];
+            const scores = tokensSeen < 516 ? [0, 2, 0] : [0, 0, 2];
             return {
                 logits: new Tensor("float32", scores, [1, 1, 3]),
                 "present_conv.0": new Tensor("float16", new Uint16Array(2), [1, 1, 2]),
@@ -46,7 +104,7 @@ test("Liquid chunks prefill, advances cached positions, and releases each tensor
             assert.equal(text, "<|startoftext|><|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>");
             return { ids: Array(513).fill(1) };
         },
-        decode(ids) { assert.deepEqual(ids, [1]); return "answer"; },
+        decode(ids) { assert.deepEqual(ids, [1, 1, 1]); return "answer"; },
     };
     const config = { layer_types: ["conv"], hidden_size: 1, conv_L_cache: 2, eos_token_id: 2, max_position_embeddings: 8192 };
     const decoder = createDecoder({ ort: { Tensor }, session, tokenizer, config, cacheType: "float16" });
@@ -54,8 +112,16 @@ test("Liquid chunks prefill, advances cached positions, and releases each tensor
     config.max_position_embeddings = 512;
     await assert.rejects(decoder.generate("hi"), { code: "ERR_GENERATION_REQUEST" });
     config.max_position_embeddings = 8192;
-    assert.equal(await decoder.generate(" hi "), "answer");
-    assert.deepEqual(lengths, [256, 256, 1, 1]);
+    const progress = [];
+    assert.equal(await decoder.generate(" hi ", event => progress.push(event)), "answer");
+    assert.deepEqual(lengths, [256, 256, 1, 1, 1, 1]);
+    assert.deepEqual(progress, [
+        { phase: "prefill", completed: 0, total: 513 },
+        { phase: "prefill", completed: 512, total: 513 },
+        { phase: "prefill", completed: 513, total: 513 },
+        { phase: "decode", completed: 1 },
+        { phase: "decode", completed: 3 },
+    ]);
     assert.ok(tensors.every(t => t.disposed));
 });
 
@@ -77,17 +143,25 @@ test("the app can submit during warm-up and receive correlated answers", async t
     const progress = [];
     const generator = createGenerator({ onProgress: event => progress.push(event) });
     const worker = TestWorker.instances[0];
-    const first = generator.generate("early question");
-    const second = generator.generate("another question");
+    const firstProgress = [], secondProgress = [];
+    const first = generator.generate("early question", event => firstProgress.push(event));
+    const second = generator.generate("another question", event => secondProgress.push(event));
     assert.deepEqual(worker.messages, [{ type: "load" }]);
     worker.send({ type: "progress", progress: { loaded: 10, total: 20 } });
     worker.send({ type: "ready" });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(worker.messages.slice(1).map(m => m.prompt), ["early question", "another question"]);
     assert.deepEqual(progress, [{ loaded: 10, total: 20 }]);
+    const firstEvent = { phase: "prefill", completed: 250, total: 300 };
+    const secondEvent = { phase: "decode", completed: 17 };
+    worker.send({ type: "generation-progress", id: worker.messages[1].id, progress: firstEvent });
+    worker.send({ type: "generation-progress", id: worker.messages[2].id, progress: secondEvent });
     worker.send({ type: "answer", id: worker.messages[2].id, answer: "answer two" });
+    worker.send({ type: "generation-progress", id: worker.messages[2].id, progress: firstEvent });
     worker.send({ type: "answer", id: worker.messages[1].id, answer: "answer one" });
     assert.deepEqual(await Promise.all([first, second]), ["answer one", "answer two"]);
+    assert.deepEqual(firstProgress, [firstEvent]);
+    assert.deepEqual(secondProgress, [secondEvent]);
     generator.dispose();
 });
 
@@ -111,6 +185,41 @@ test("a crashed worker rejects pending requests and the next request opens a new
     assert.equal(await next, "recovered");
     generator.dispose();
     await assert.rejects(generator.generate("closed"), /closed/);
+});
+
+test("browser bridge reports request progress before the final answer", async t => {
+    const oldWorker = globalThis.Worker;
+    const oldDocument = globalThis.document;
+    t.after(() => {
+        if (oldWorker) globalThis.Worker = oldWorker; else delete globalThis.Worker;
+        if (oldDocument) globalThis.document = oldDocument; else delete globalThis.document;
+    });
+    globalThis.document = { baseURI: new URL("../public/", import.meta.url).href };
+    globalThis.Worker = class extends TestWorker {
+        postMessage(message) {
+            queueMicrotask(() => {
+                if (message.type === "load") return this.send({ type: "ready" });
+                const id = message.id;
+                for (const progress of [
+                    { phase: "tokenize" },
+                    { phase: "prefill", completed: 256, total: 444 },
+                    { phase: "decode", completed: 1 },
+                    { phase: "decode", completed: 23 },
+                ]) this.send({ type: "generation-progress", id, progress });
+                this.send({ type: "answer", id, answer: "done" });
+            });
+        }
+    };
+    const { generateAnswer } = await import("../src/answer-provider.js");
+    const activity = [];
+    assert.equal(await generateAnswer("test question", message => activity.push(message)), "done");
+    assert.deepEqual(activity, [
+        "Preparing prompt",
+        "Reading retrieved sources · 256 of 444 prompt tokens",
+        "Generating answer · 1 token",
+        "Generating answer · 23 tokens",
+    ]);
+    assert.equal(await generateAnswer("caller without progress"), "done");
 });
 
 test("native worker reuses the model, recovers from errors and releases on EOF", { timeout: 10_000 }, async t => {

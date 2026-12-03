@@ -10,6 +10,7 @@ pub mod comparison;
 pub mod config;
 pub mod context;
 pub mod file;
+mod file_excerpt;
 pub mod folder;
 pub mod fusion;
 pub mod graph;

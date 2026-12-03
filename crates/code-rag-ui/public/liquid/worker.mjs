@@ -87,7 +87,9 @@ async function handle(data) {
             model = await loadModel({ platform: "browser", loadAsset, importModule, initializing: () => progress("Preparing local model", true) });
             self.postMessage({ type: "ready" });
         } else if (data.type === "generate") {
-            const answer = await model.generate(data.prompt);
+            const report = progress => self.postMessage({ type: "generation-progress", id: data.id, progress });
+            report({ phase: "tokenize" });
+            const answer = await model.generate(data.prompt, report);
             self.postMessage({ type: "answer", id: data.id, answer });
         }
     } catch (error) {

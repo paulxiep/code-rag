@@ -53,7 +53,9 @@ fn node_query(project: &str, node: VizNodeClick) -> ChatInput {
     let basename = node.file.rsplit('/').next().unwrap_or_default();
     let query = if node.kind == "file" {
         let file = if basename.is_empty() { name } else { basename };
-        format!("What is the role of `{file}` in the architecture of the `{project}` project?")
+        format!(
+            "What does `{file}` do in the `{project}` project? Explain its role using the definitions in that file."
+        )
     } else if basename.is_empty() {
         format!("What does `{name}` in the `{project}` project do and what depends on it?")
     } else {
@@ -93,7 +95,7 @@ mod tests {
             assert_eq!(
                 request.query,
                 format!(
-                    "What is the role of `{basename}` in the architecture of the `invoice-parse` project?"
+                    "What does `{basename}` do in the `invoice-parse` project? Explain its role using the definitions in that file."
                 )
             );
             let anchor = request.anchor.unwrap();
